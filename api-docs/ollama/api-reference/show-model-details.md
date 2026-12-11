@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -50,6 +58,11 @@ paths:
                   Gemma Terms of Use 
 
                   Last modified: February 21, 2024...
+                licenses:
+                  - |-
+                    Gemma Terms of Use 
+
+                    Last modified: February 21, 2024...
                 capabilities:
                   - completion
                   - thinking
@@ -174,7 +187,17 @@ components:
           description: Model parameter settings serialized as text
         license:
           type: string
-          description: The license of the model
+          deprecated: true
+          description: >-
+            All license text for the model, with multiple licenses joined by
+            newlines. Use `licenses` instead.
+        licenses:
+          type: array
+          items:
+            type: string
+          description: >-
+            One entry per license layer, in manifest order (for example, a base
+            model and a draft model from different publishers)
         modified_at:
           type: string
           description: Last modified timestamp in ISO 8601 format
