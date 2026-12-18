@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -33,7 +41,7 @@ curl https://ollama.com/v1/messages \
   }'
 ```
 
-Read text blocks from `content`. The cloud endpoint requires `Authorization: Bearer`; it does not accept `x-api-key` alone.
+Read text blocks from `content`. You can also send your Ollama API key in `x-api-key`. A valid `Authorization` credential takes precedence. If the header is missing or empty, or the credential is invalid, Ollama tries `x-api-key`.
 
 Compatible models support messages, streaming, and function calling. Tool-choice controls, deferred tools, and hosted web search are not fully supported.
 
@@ -320,7 +328,9 @@ See the [Claude Code guide](https://docs.ollama.com/integrations/claude-code.md)
 * [x] `ping`
 * [x] `error`
 
-Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
+Errors before streaming begins return an HTTP error. The local server can send an `error` event after streaming begins.
+
+Use `/api/show` to discover a model's supported thinking values and default. `thinking.type: "enabled"` and `"disabled"` act as explicit on/off controls. Models that cannot disable thinking use their lowest supported level for `"disabled"`. With `enabled`, the local server honors `output_config.effort` if the model supports that effort and it keeps thinking on. With `disabled`, the local server applies the model's disabled thinking behavior regardless of `output_config.effort`. When a model uses its metadata to resolve named levels, supported `output_config.effort` names are applied exactly and unsupported names resolve to the model default. Models without metadata keep the existing compatibility behavior, which trims and lowercases effort names and maps `"xhigh"` to `"high"`.
 
 ## Models
 
@@ -367,7 +377,7 @@ curl http://localhost:11434/v1/messages \
 
 ### Behavior differences
 
-* The local server does not validate API keys. Direct cloud inference requires a valid bearer token.
+* The local server does not validate API keys. Direct cloud inference requires a valid Ollama API key.
 * The hosted endpoint rejects `anthropic-version` values older than `2023-06-01`. Use `2023-06-01` in requests.
 * Token counts are approximations based on the underlying model's tokenizer
 
@@ -384,7 +394,6 @@ The following Anthropic API features are not currently supported:
 | Batches API | `/v1/messages/batches` for async batch processing |
 | Citations | `citations` content blocks |
 | PDF support | `document` content blocks with PDF files |
-| Server-sent errors | `error` events during streaming (errors return HTTP status) |
 
 ### Partial support
 

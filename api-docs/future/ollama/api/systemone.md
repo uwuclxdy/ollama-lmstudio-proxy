@@ -1,10 +1,18 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
 
 # System One
 
-> Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples.
+> Answer choice, yes/no, and scoring questions with a System One model, locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or v0.40.5 or later for cloud models. See the [decision guide](/capabilities/decision) for examples
 
 
 * Returns one JSON response; streaming, video, tools, and generation controls are not supported.
@@ -36,7 +44,7 @@ paths:
         Answer choice, yes/no, and scoring questions with a System One model,
         locally or in Ollama's cloud. Requires Ollama v0.35.0 or later, or
         v0.40.5 or later for cloud models. See the [decision
-        guide](/capabilities/decision) for examples.
+        guide](/capabilities/decision) for examples
       operationId: systemone
       requestBody:
         required: true
@@ -432,5 +440,8 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API Key
+      description: >-
+        Use an Ollama API key for direct requests to `https://ollama.com`. The
+        local server does not require an API key.
 
 ````
