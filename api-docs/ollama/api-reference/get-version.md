@@ -1,10 +1,18 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
 
 # Get version
 
-> Retrieve the version of the Ollama
+> Get the version of the local Ollama server
 
 
 
@@ -28,7 +36,7 @@ paths:
   /api/version:
     get:
       summary: Get version
-      description: Retrieve the version of the Ollama
+      description: Get the version of the local Ollama server
       operationId: version
       responses:
         '200':

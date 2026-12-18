@@ -1,0 +1,51 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
+> ## Documentation Index
+> Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
+> Use this file to discover all available pages before exploring further.
+
+# Usage and billing
+
+> Review usage, add shared credits, and manage billing.
+
+Team members share included and purchased credits. Requests from team accounts and team-owned API keys use these balances.
+
+## Review usage
+
+Switch to your team account and open [Usage](https://ollama.com/settings).
+
+* Members see their own usage and the shared balance.
+* Admins can select **Team** for the whole team's usage or **You** for their own. The team view breaks down usage by model, key, and member.
+
+## Shared credits
+
+Plan-included credits are consumed first, then purchased credits. On current Team plans, included credits reset monthly on your subscription's renewal date. Unused included credits don't roll over. See [pricing](https://ollama.com/pricing) for amounts and model rates.
+
+Admins can select **Add credits** on the [Dashboard](https://ollama.com/dashboard) page or set up **Auto-reload**. Choose how much to add, the balance that triggers a reload, and a monthly maximum. Members can see its status; only admins can change it.
+
+## Manage billing
+
+As an admin, open [Billing](https://ollama.com/settings/billing) to:
+
+* Review the team's plan and renewal date.
+* Update payment details or change the subscription with **Manage subscription**.
+* View invoice records.
+
+If the team is inactive or a payment is past due, use this page to renew or resolve the payment issue.
+
+## Usage and balance APIs
+
+The [usage API](https://docs.ollama.com/api/cloud-usage.md) returns your own usage by default. Admins can add `scope=team` for team totals:
+
+```shell theme={"system"}
+curl 'https://ollama.com/api/usage?range=7d&scope=team' \
+  -H "Authorization: Bearer $OLLAMA_API_KEY"
+```
+
+Use your admin account's API key for this request. The [balance API](https://docs.ollama.com/api/balance.md) returns the same shared balances for all members.
