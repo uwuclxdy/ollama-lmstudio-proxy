@@ -1,10 +1,18 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
 
 # Cloud usage
 
-> Usage statistics for cloud inference, web search, and web fetch.
+> Usage statistics for cloud inference, web search, and web fetch
 
 ```shell Request theme={"system"}
 curl 'https://ollama.com/api/usage?range=24h' \
@@ -279,7 +287,7 @@ paths:
   /api/usage:
     get:
       summary: Cloud usage
-      description: Usage statistics for cloud inference, web search, and web fetch.
+      description: Usage statistics for cloud inference, web search, and web fetch
       operationId: usage
       parameters:
         - name: range
@@ -504,5 +512,8 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API Key
+      description: >-
+        Use an Ollama API key for direct requests to `https://ollama.com`. The
+        local server does not require an API key.
 
 ````
