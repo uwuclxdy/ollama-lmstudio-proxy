@@ -149,6 +149,23 @@ pub async fn handle_lmstudio_passthrough(
                     crate::lmstudio::request::rewrite_json_object_format(body_json);
                 }
 
+                // Ollama documents `max_completion_tokens` for
+                // /v1/chat/completions alone: a positive value takes precedence
+                // over `max_tokens` (api-docs/ollama/api/openai-compatibility.md).
+                // LM Studio ignores the field and honors `max_tokens`, so carry
+                // a positive one into it and leave every other value alone. The
+                // client's key stays as sent: LM Studio ignores it.
+                if endpoint == "/v1/chat/completions"
+                    && let Some(ref mut body_json) = current_body
+                    && let Some(limit) = body_json
+                        .get("max_completion_tokens")
+                        .and_then(Value::as_u64)
+                        .filter(|limit| *limit > 0)
+                    && let Some(obj) = body_json.as_object_mut()
+                {
+                    obj.insert("max_tokens".to_string(), Value::from(limit));
+                }
+
                 // encoding_format:"base64" on embeddings: LM Studio ignores the
                 // field and returns floats regardless — strip it outbound and
                 // transcode the response ourselves. Stripping also protects

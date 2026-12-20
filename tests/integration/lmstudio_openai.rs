@@ -671,6 +671,350 @@ async fn openai_chat_completions_tools_forwarded() {
     );
 }
 
+// ── POST /v1/chat/completions — max_completion_tokens ─────────────────────────
+//
+// Upstream documents `max_completion_tokens` for /v1/chat/completions alone: a
+// positive value takes precedence over `max_tokens`. LM Studio ignores the
+// field, so the passthrough carries a positive one into the `max_tokens` it
+// honors and leaves every other value — and the client's key — as sent.
+
+/// The one model the catalog stub lists for this section, by its LM Studio key.
+const STUB_MODEL_KEY: &str = "meta/llama-3.2";
+
+/// POST `body` to `/v1/chat/completions` and return the JSON body the LM
+/// Studio stub received, after the proxy's rewrites.
+async fn backend_chat_completions_body(
+    p: &crate::common::TestProxy,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    mount_native_models(p, STUB_MODEL_KEY).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-cap",
+            "object": "chat.completion",
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+        })))
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .expect("POST /v1/chat/completions");
+    assert_eq!(
+        resp.status(),
+        200,
+        "the stub must answer the forwarded request"
+    );
+
+    let requests = p.mock.received_requests().await.expect("recorded requests");
+    let sent = requests
+        .iter()
+        .find(|r| r.url.path() == "/v1/chat/completions")
+        .expect("a chat completions request reached the backend");
+    serde_json::from_slice(&sent.body).expect("request body json")
+}
+
+#[tokio::test]
+async fn openai_chat_completions_positive_max_completion_tokens_overrides_max_tokens() {
+    let p = spawn_proxy().await;
+    let sent = backend_chat_completions_body(
+        &p,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 7,
+            "max_tokens": 50
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        sent["max_tokens"],
+        json!(7),
+        "a positive max_completion_tokens takes precedence over max_tokens: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_completions_max_completion_tokens_sets_max_tokens_when_absent() {
+    let p = spawn_proxy().await;
+    let sent = backend_chat_completions_body(
+        &p,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 7
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        sent["max_tokens"],
+        json!(7),
+        "a positive max_completion_tokens caps the output with no max_tokens beside it: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_completions_non_positive_integer_max_completion_tokens_leaves_max_tokens() {
+    for value in [
+        json!(0),
+        json!(-3),
+        json!("7"),
+        json!(null),
+        json!(7.0),
+        json!(7.5),
+        json!(true),
+    ] {
+        let p = spawn_proxy().await;
+        let sent = backend_chat_completions_body(
+            &p,
+            json!({
+                "model": STUB_MODEL_KEY,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "max_completion_tokens": value,
+                "max_tokens": 50
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            sent["max_tokens"],
+            json!(50),
+            "max_completion_tokens {value} is not a positive integer, so max_tokens stands: {sent}"
+        );
+        assert_eq!(
+            sent["max_completion_tokens"], value,
+            "the client's key stays as sent: {sent}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openai_chat_completions_zero_max_completion_tokens_adds_no_max_tokens() {
+    let p = spawn_proxy().await;
+    let sent = backend_chat_completions_body(
+        &p,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 0
+        }),
+    )
+    .await;
+
+    assert!(
+        sent.get("max_tokens").is_none(),
+        "an ignored value must not add a max_tokens key: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_completions_without_max_completion_tokens_forwards_unchanged() {
+    let p = spawn_proxy().await;
+    let sent = backend_chat_completions_body(
+        &p,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        sent,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }),
+        "no max_completion_tokens means today's forwarded body"
+    );
+    assert!(
+        sent.get("max_tokens").is_none(),
+        "no max_tokens may appear: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_completions_keeps_client_max_completion_tokens_beside_max_tokens() {
+    let p = spawn_proxy().await;
+    let sent = backend_chat_completions_body(
+        &p,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 7,
+            "max_tokens": 50
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        sent,
+        json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_completion_tokens": 7,
+            "max_tokens": 7
+        }),
+        "only max_tokens changes; the client's max_completion_tokens stays as sent"
+    );
+}
+
+#[tokio::test]
+async fn openai_chat_completions_streaming_max_completion_tokens_overrides_max_tokens() {
+    let p = spawn_proxy().await;
+    mount_native_models(&p, STUB_MODEL_KEY).await;
+
+    let sse_payload = concat!(
+        "data: {\"id\":\"chatcmpl-cap\",\"object\":\"chat.completion.chunk\",",
+        "\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(sse_payload.as_bytes(), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/v1/chat/completions"))
+        .json(&json!({
+            "model": STUB_MODEL_KEY,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": true,
+            "max_completion_tokens": 7,
+            "max_tokens": 50
+        }))
+        .send()
+        .await
+        .expect("POST /v1/chat/completions streaming");
+
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes().await.expect("bytes");
+    assert_eq!(bytes.as_ref(), sse_payload.as_bytes());
+
+    let requests = p.mock.received_requests().await.expect("recorded requests");
+    let sent = requests
+        .iter()
+        .find(|r| r.url.path() == "/v1/chat/completions")
+        .expect("a chat completions request reached the backend");
+    let sent: serde_json::Value = serde_json::from_slice(&sent.body).expect("request body json");
+    assert_eq!(
+        sent["max_tokens"],
+        json!(7),
+        "a streamed request gets the same max_tokens as a non-streamed one: {sent}"
+    );
+}
+
+#[tokio::test]
+async fn other_v1_routes_forward_max_completion_tokens_byte_for_byte() {
+    let p = spawn_proxy().await;
+    mount_native_models(&p, STUB_MODEL_KEY).await;
+
+    // The parsed body re-encoded with its keys sorted: what the passthrough
+    // forwards today, and must keep forwarding, for the request below.
+    let expected: &[u8] =
+        br#"{"max_completion_tokens":7,"max_tokens":50,"model":"meta/llama-3.2"}"#;
+    let routes = [
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/embeddings",
+        "/v1/messages",
+    ];
+    for route in routes {
+        Mock::given(method("POST"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+            .expect(1)
+            .mount(&p.mock)
+            .await;
+
+        let resp = p
+            .client
+            .post(p.url(route))
+            .json(&json!({
+                "model": STUB_MODEL_KEY,
+                "max_completion_tokens": 7,
+                "max_tokens": 50
+            }))
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("POST {route}: {error}"));
+        assert_eq!(resp.status(), 200, "{route}");
+    }
+
+    let requests = p.mock.received_requests().await.expect("recorded requests");
+    for route in routes {
+        let sent = requests
+            .iter()
+            .find(|r| r.url.path() == route)
+            .unwrap_or_else(|| panic!("a POST {route} reached the backend"));
+        assert_eq!(
+            sent.body.as_slice(),
+            expected,
+            "{route} must keep forwarding max_completion_tokens byte-for-byte"
+        );
+    }
+}
+
+#[tokio::test]
+async fn openai_chat_completions_non_object_body_takes_unchanged_path() {
+    let p = spawn_proxy().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .expect(2)
+        .mount(&p.mock)
+        .await;
+
+    // Each body beside the bytes the passthrough forwards today.
+    let cases: [(serde_json::Value, &[u8]); 2] = [
+        (
+            json!([1, "two", { "max_completion_tokens": 7 }]),
+            br#"[1,"two",{"max_completion_tokens":7}]"#,
+        ),
+        (json!(7), b"7"),
+    ];
+    for (body, _) in &cases {
+        let resp = p
+            .client
+            .post(p.url("/v1/chat/completions"))
+            .json(body)
+            .send()
+            .await
+            .expect("POST /v1/chat/completions with a non-object body");
+        assert_eq!(
+            resp.status(),
+            200,
+            "a non-object body still forwards: {body}"
+        );
+    }
+
+    let requests = p.mock.received_requests().await.expect("recorded requests");
+    let forwarded: Vec<&[u8]> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .map(|r| r.body.as_slice())
+        .collect();
+    let expected: Vec<&[u8]> = cases.iter().map(|(_, bytes)| *bytes).collect();
+    assert_eq!(
+        forwarded, expected,
+        "an array or scalar body takes today's path unchanged"
+    );
+}
+
 // ── Request header forwarding ─────────────────────────────────────────────────
 
 #[tokio::test]
