@@ -20,6 +20,13 @@ async fn web_search_unconfigured_returns_501() {
         .await
         .expect("POST /api/web_search");
     assert_eq!(resp.status().as_u16(), 501);
+    // The message is the pre-change code's own 501 body on this request,
+    // pinned whole so a wording change cannot ship green.
+    let body: Value = resp.json().await.expect("json error body");
+    assert_eq!(
+        body,
+        json!({"error": "web_search is not configured: set --search-url to a provider that accepts {query, max_results} and returns {results:[{title,url,content}]}"})
+    );
 }
 
 #[tokio::test]
@@ -148,11 +155,11 @@ async fn web_search_provider_error_returns_502() {
 }
 
 #[tokio::test]
-async fn web_search_defaults_max_results_to_5() {
+async fn web_search_defaults_max_results_to_3() {
     let p = spawn_proxy_with_search().await;
     Mock::given(method("POST"))
         .and(path("/search"))
-        .and(body_partial_json(json!({ "max_results": 5 })))
+        .and(body_partial_json(json!({ "max_results": 3 })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
         .expect(1)
         .mount(&p.mock)
@@ -166,6 +173,62 @@ async fn web_search_defaults_max_results_to_5() {
         .await
         .expect("POST /api/web_search");
     assert_eq!(resp.status(), 200);
+    p.mock.verify().await;
+}
+
+#[tokio::test]
+async fn web_search_zero_max_results_uses_default() {
+    let p = spawn_proxy_with_search().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .and(body_partial_json(json!({ "max_results": 3 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .expect(2)
+        .mount(&p.mock)
+        .await;
+
+    for max_results in [json!(0), json!(0.0)] {
+        let resp = p
+            .client
+            .post(p.url("/api/web_search"))
+            .json(&json!({ "query": "x", "max_results": max_results }))
+            .send()
+            .await
+            .expect("POST /api/web_search");
+        assert_eq!(
+            resp.status(),
+            200,
+            "max_results {max_results} must reach the provider as the default 3"
+        );
+    }
+    p.mock.verify().await;
+}
+
+#[tokio::test]
+async fn web_search_negative_or_non_integer_max_results_uses_default() {
+    let p = spawn_proxy_with_search().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .and(body_partial_json(json!({ "max_results": 3 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+        .expect(4)
+        .mount(&p.mock)
+        .await;
+
+    for max_results in [json!(-1), json!("5"), json!(2.5), json!(null)] {
+        let resp = p
+            .client
+            .post(p.url("/api/web_search"))
+            .json(&json!({ "query": "x", "max_results": max_results }))
+            .send()
+            .await
+            .expect("POST /api/web_search");
+        assert_eq!(
+            resp.status(),
+            200,
+            "max_results {max_results} must reach the provider as the default 3"
+        );
+    }
     p.mock.verify().await;
 }
 
@@ -188,6 +251,34 @@ async fn web_search_clamps_max_results_to_10() {
         .await
         .expect("POST /api/web_search");
     assert_eq!(resp.status(), 200);
+    p.mock.verify().await;
+}
+
+#[tokio::test]
+async fn web_search_max_results_within_cap_reaches_provider_unchanged() {
+    let p = spawn_proxy_with_search().await;
+    for max_results in [1, 3, 10] {
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .and(body_partial_json(json!({ "max_results": max_results })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": [] })))
+            .expect(1)
+            .mount(&p.mock)
+            .await;
+
+        let resp = p
+            .client
+            .post(p.url("/api/web_search"))
+            .json(&json!({ "query": "x", "max_results": max_results }))
+            .send()
+            .await
+            .expect("POST /api/web_search");
+        assert_eq!(
+            resp.status(),
+            200,
+            "max_results {max_results} must reach the provider unchanged"
+        );
+    }
     p.mock.verify().await;
 }
 
@@ -345,4 +436,69 @@ async fn web_search_empty_results_stays_200() {
         200,
         "an empty results array is a legitimate no-hits response"
     );
+}
+
+#[tokio::test]
+async fn web_search_null_results_relayed_as_200() {
+    let p = spawn_proxy_with_search().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": null })))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/web_search"))
+        .json(&json!({ "query": "no hits" }))
+        .send()
+        .await
+        .expect("POST /api/web_search null results");
+    assert_eq!(
+        resp.status(),
+        200,
+        "`results: null` is Ollama's no-matches answer and must not be refused"
+    );
+    let body = resp.text().await.expect("response body");
+    assert_eq!(
+        body, r#"{"results":null}"#,
+        "the provider's body must be relayed as sent"
+    );
+}
+
+#[tokio::test]
+async fn web_search_non_array_results_returns_502() {
+    let p = spawn_proxy_with_search().await;
+    for provider_body in [
+        json!({ "results": "x" }),
+        json!({ "results": {} }),
+        json!({}),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&provider_body))
+            .mount(&p.mock)
+            .await;
+
+        let resp = p
+            .client
+            .post(p.url("/api/web_search"))
+            .json(&json!({ "query": "hi" }))
+            .send()
+            .await
+            .expect("POST /api/web_search non-array results");
+
+        assert_eq!(
+            resp.status().as_u16(),
+            502,
+            "a non-array, non-null `results` must be rejected; provider body {provider_body}"
+        );
+        let body: Value = resp.json().await.expect("json error body");
+        let msg = body["error"].as_str().unwrap_or_default().to_lowercase();
+        assert!(
+            msg.contains("shape") && msg.contains("missing or non-array 'results'"),
+            "502 must keep today's shape message; got {body}"
+        );
+        p.mock.reset().await;
+    }
 }

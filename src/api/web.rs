@@ -132,8 +132,8 @@ pub async fn handle_web_fetch(
 /// Handle `POST /api/web_search` via a generic JSON-passthrough provider.
 ///
 /// Forwards `{query, max_results}` to the operator-configured `search_url`
-/// (optionally with a bearer key) and returns the provider's JSON verbatim —
-/// expected to already be Ollama-shaped (`{results:[{title,url,content}]}`).
+/// (optionally with a bearer key) and returns the provider's JSON, re-serialized, once it
+/// validates as Ollama-shaped (`{results:[{title,url,content}]}`).
 /// Returns 501 when no provider is configured. `search_url` is set by the
 /// operator (not the caller), so there is no SSRF surface here.
 pub async fn handle_web_search(
@@ -154,14 +154,15 @@ pub async fn handle_web_search(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProxyError::bad_request("Missing 'query' field"))?;
 
-    // Ollama's web-search spec: max_results defaults to 5, capped at 10.
+    // Ollama's web-search spec: max_results defaults to 3, zero uses the
+    // default, and values above 10 are capped at 10.
     let max_results = body
         .get("max_results")
         .and_then(json_as_i64)
-        .filter(|n| *n >= 0)
-        .map(|n| n as u64)
-        .unwrap_or(5)
-        .clamp(1, 10);
+        .and_then(|n| u64::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3)
+        .min(10);
 
     let mut request = web_client()
         .post(provider_url)
@@ -206,10 +207,14 @@ pub async fn handle_web_search(
 }
 
 /// Check `value` against Ollama's documented `web_search` response shape
-/// (`api-docs/ollama/capabilities/web-search.md`): `results` must be an array,
-/// and each element must carry `title`/`url`/`content` as strings (extra keys
-/// are fine; an empty array is a legitimate no-hits response).
+/// (`api-docs/ollama/capabilities/web-search.md`): `results` must be an array
+/// or `null` (the documented no-matches answer, relayed as sent), and each
+/// element must carry `title`/`url`/`content` as strings (extra keys are fine;
+/// an empty array is a legitimate no-hits response).
 fn validate_web_search_results(value: &Value) -> Result<(), String> {
+    if value.get("results").is_some_and(Value::is_null) {
+        return Ok(());
+    }
     let results = value
         .get("results")
         .and_then(Value::as_array)
