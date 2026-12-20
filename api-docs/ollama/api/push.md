@@ -1,9 +1,20 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
 
 # Push a model
 
+> Upload a local model to a registry
+
+To publish to ollama.com, [sign in](https://docs.ollama.com/api/authentication.md#signing-in) and prefix the model name with your username, such as `myuser/mymodel`. Use [Copy a model](https://docs.ollama.com/api/copy.md) to give an existing model a new name.
 
 
 ## OpenAPI
@@ -26,6 +37,7 @@ paths:
   /api/push:
     post:
       summary: Push a model
+      description: Upload a local model to a registry
       operationId: push
       requestBody:
         required: true

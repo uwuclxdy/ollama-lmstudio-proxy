@@ -1,3 +1,11 @@
+---
+agent:
+  instructions: Use this search API to find relevant content across this site with keywords or natural-language queries, instead of crawling individual pages. Results are returned in Markdown.
+  endpoint: https://docs.ollama.com/.well-known/search?q={query}
+  method: GET
+  documentation: https://developers.cloudflare.com/ai-search/how-to/search-for-agents/
+---
+
 > ## Documentation Index
 > Fetch the complete documentation index at: https://docs.ollama.com/llms.txt
 > Use this file to discover all available pages before exploring further.
@@ -36,7 +44,7 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
-Choose a [cloud model](https://ollama.com/search?c=cloud). The cloud API does not support stateful Responses, built-in web search through `/v1/responses`, or custom/freeform tool-call replay.
+Choose a [cloud model](https://ollama.com/search?c=cloud). When web search is available to your account, include `{"type":"web_search"}` in `tools` to use built-in web search with `/v1/responses`. The cloud API does not support stateful Responses or custom/freeform tool-call replay.
 
 ## Local server usage
 
@@ -231,6 +239,7 @@ curl -X POST http://localhost:11434/v1/chat/completions \
 * [x] `temperature`
 * [x] `top_p`
 * [x] `max_tokens`
+* [x] `max_completion_tokens` (a positive value takes precedence over `max_tokens` and both limit total generated tokens, including reasoning tokens)
 * [x] `tools`
 * [x] `reasoning_effort` (model-defined names and compatibility aliases)
 * [x] `reasoning`
@@ -399,7 +408,7 @@ Ollama supports the [OpenAI Responses API](https://platform.openai.com/docs/api-
 * [x] `think` (Ollama extension; boolean, model-defined string, or `null`)
 * [ ] `previous_response_id` (stateful v1/responses not supported)
 * [ ] `conversation` (stateful v1/responses not supported)
-* [ ] `truncation`
+* [x] `truncation` (local server, `auto` or `disabled`, defaults to `disabled`)
 
 ## Models
 
