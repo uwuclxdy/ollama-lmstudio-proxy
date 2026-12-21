@@ -1,0 +1,2 @@
+# Backend captures are pinned by sha256; keep their bytes as stored (no CRLF conversion).
+tests/fixtures/** -text
