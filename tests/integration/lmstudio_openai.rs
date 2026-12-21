@@ -293,7 +293,7 @@ async fn openai_embeddings_forwarded() {
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "object": "list",
-            "data": [{ "object": "embedding", "index": 0, "embedding": [0.1, 0.2, 0.3] }],
+            "data": [{ "object": "embedding", "index": 0, "embedding": [3, 4] }],
             "model": "text-embedding-nomic-embed-text-v1.5"
         })))
         .expect(1)
@@ -315,6 +315,11 @@ async fn openai_embeddings_forwarded() {
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body["object"], "list");
     assert_eq!(body["data"][0]["object"], "embedding");
+    assert_eq!(
+        body["data"][0]["embedding"],
+        json!([3, 4]),
+        "/v1/embeddings passthrough must stay raw, not L2-normalized"
+    );
 }
 
 #[tokio::test]

@@ -517,12 +517,18 @@ async fn embed_batch_order_preserved() {
     let p = spawn_proxy().await;
     mount_models(&p, "all-minilm").await;
 
-    // Each vector is uniquely identifiable by its first element
+    // Each vector is distinct and must come back in input order, L2-normalized
     let vecs = vec![
         vec![1.0_f32, 0.0, 0.0],
         vec![0.0_f32, 2.0, 0.0],
         vec![0.0_f32, 0.0, 3.0],
         vec![4.0_f32, 4.0, 4.0],
+    ];
+    let expected: [Vec<f64>; 4] = [
+        vec![1.0, 0.0, 0.0],
+        vec![0.0, 1.0, 0.0],
+        vec![0.0, 0.0, 1.0],
+        vec![1.0 / 3f64.sqrt(); 3],
     ];
 
     Mock::given(method("POST"))
@@ -548,14 +554,16 @@ async fn embed_batch_order_preserved() {
     let embeddings = body["embeddings"].as_array().expect("embeddings");
     assert_eq!(embeddings.len(), 4);
 
-    for (i, expected) in vecs.iter().enumerate() {
+    for (i, exp) in expected.iter().enumerate() {
         let got = embeddings[i].as_array().expect("inner array");
-        let first = got[0].as_f64().expect("f64");
-        assert!(
-            (first - expected[0] as f64).abs() < 1e-5,
-            "vector {i} order mismatch: expected first={}, got {first}",
-            expected[0]
-        );
+        assert_eq!(got.len(), exp.len(), "vector {i} width");
+        for (j, e) in exp.iter().enumerate() {
+            let g = got[j].as_f64().expect("f64");
+            assert!(
+                (g - e).abs() < 1e-9,
+                "vector {i} dim {j} order mismatch: expected {e}, got {g}"
+            );
+        }
     }
 }
 
@@ -1610,4 +1618,242 @@ async fn embed_lifts_entry_with_null_media_key() {
         "a media key serialized as null carries no media and must not reject the entry"
     );
     p.mock.verify().await;
+}
+
+// ---------------------------------------------------------------------------
+// 41. /api/embed L2-normalizes returned vectors (api-docs/ollama/api/embed.md:17)
+// ---------------------------------------------------------------------------
+
+fn assert_vector_close(got: &Value, expected: &[f64], tolerance: f64) {
+    let components = got.as_array().expect("vector must be a JSON array");
+    assert_eq!(components.len(), expected.len(), "vector width: {got}");
+    for (dim, (component, want)) in components.iter().zip(expected).enumerate() {
+        let value = component
+            .as_f64()
+            .expect("component must be a finite number");
+        assert!(
+            (value - want).abs() < tolerance,
+            "dim {dim}: expected {want}, got {value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn embed_normalizes_returned_vector_to_unit_length() {
+    let p = spawn_proxy().await;
+    mount_models(&p, "all-minilm").await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(lm_response_single("all-minilm", vec![3.0, 4.0])),
+        )
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/embed"))
+        .json(&json!({ "model": "all-minilm", "input": "normalize me" }))
+        .send()
+        .await
+        .expect("POST /api/embed");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    let embeddings = body["embeddings"].as_array().expect("embeddings array");
+    assert_eq!(embeddings.len(), 1);
+    assert_vector_close(&embeddings[0], &[0.6, 0.8], 1e-9);
+}
+
+#[tokio::test]
+async fn legacy_embeddings_normalizes_returned_vector_to_unit_length() {
+    let p = spawn_proxy().await;
+    mount_models(&p, "all-minilm").await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(lm_response_single("all-minilm", vec![3.0, 4.0])),
+        )
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/embeddings"))
+        .json(&json!({ "model": "all-minilm", "prompt": "normalize me" }))
+        .send()
+        .await
+        .expect("POST /api/embeddings");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    let embedding = body.get("embedding").expect("singular embedding key");
+    assert_vector_close(embedding, &[0.6, 0.8], 1e-9);
+    assert!(
+        body.get("embeddings").is_none(),
+        "legacy endpoint answers singular `embedding`, never `embeddings`"
+    );
+}
+
+#[tokio::test]
+async fn embed_normalizes_each_batch_vector_by_its_own_norm() {
+    let p = spawn_proxy().await;
+    mount_models(&p, "all-minilm").await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(lm_response_multi(
+            "all-minilm",
+            vec![vec![3.0, 4.0], vec![-5.0, 12.0]],
+        )))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/embed"))
+        .json(&json!({ "model": "all-minilm", "input": ["first", "second"] }))
+        .send()
+        .await
+        .expect("POST /api/embed batch");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    let embeddings = body["embeddings"].as_array().expect("embeddings array");
+    assert_eq!(embeddings.len(), 2);
+    assert_vector_close(&embeddings[0], &[0.6, 0.8], 1e-9);
+    assert_vector_close(
+        &embeddings[1],
+        &[-0.384_615_384_615_384_64, 0.923_076_923_076_923_1],
+        1e-9,
+    );
+}
+
+#[tokio::test]
+async fn embed_zero_and_empty_vectors_pass_through_unchanged() {
+    let p = spawn_proxy().await;
+    mount_models(&p, "all-minilm").await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(lm_response_multi(
+            "all-minilm",
+            vec![vec![0.0, 0.0, 0.0], vec![]],
+        )))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/embed"))
+        .json(&json!({ "model": "all-minilm", "input": ["zeros", "empty"] }))
+        .send()
+        .await
+        .expect("POST /api/embed zero vectors");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    let embeddings = body["embeddings"].as_array().expect("embeddings array");
+    assert_eq!(embeddings.len(), 2, "no vector entry may be dropped");
+    assert_vector_close(&embeddings[0], &[0.0, 0.0, 0.0], 1e-12);
+    assert_eq!(embeddings[1], json!([]));
+    let serialized = serde_json::to_string(&body).expect("serialize response");
+    assert!(
+        !serialized.contains("null"),
+        "zero-norm vectors must never serialize to null/NaN: {serialized}"
+    );
+}
+
+#[tokio::test]
+async fn embed_normalizes_vectors_of_extreme_magnitude() {
+    let p = spawn_proxy().await;
+    mount_models(&p, "all-minilm").await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [
+                {"object": "embedding", "index": 0, "embedding": [1e200_f64, 1e200_f64]},
+                {"object": "embedding", "index": 1, "embedding": [1e200_f64, -1e200_f64]},
+                {"object": "embedding", "index": 2, "embedding": [1e-200_f64, 1e-200_f64]}
+            ],
+            "model": "all-minilm",
+            "usage": {"prompt_tokens": 3, "total_tokens": 3}
+        })))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/embed"))
+        .json(&json!({
+            "model": "all-minilm",
+            "input": ["huge", "negative huge", "tiny"]
+        }))
+        .send()
+        .await
+        .expect("POST /api/embed extreme magnitudes");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    let embeddings = body["embeddings"].as_array().expect("embeddings array");
+    assert_eq!(embeddings.len(), 3);
+    assert_vector_close(
+        &embeddings[0],
+        &[0.707_106_781_186_547_5, 0.707_106_781_186_547_5],
+        1e-9,
+    );
+    assert_vector_close(
+        &embeddings[1],
+        &[0.707_106_781_186_547_5, -0.707_106_781_186_547_5],
+        1e-9,
+    );
+    assert_vector_close(
+        &embeddings[2],
+        &[0.707_106_781_186_547_5, 0.707_106_781_186_547_5],
+        1e-9,
+    );
+}
+
+#[tokio::test]
+async fn embed_malformed_embeddings_pass_through_unchanged() {
+    let p = spawn_proxy().await;
+    mount_models(&p, "all-minilm").await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [
+                {"object": "embedding", "index": 0, "embedding": "not-an-array"},
+                {"object": "embedding", "index": 1, "embedding": null},
+                {"object": "embedding", "index": 2, "embedding": [1, "x", 2]},
+                {"object": "embedding", "index": 3}
+            ],
+            "model": "all-minilm",
+            "usage": {"prompt_tokens": 4, "total_tokens": 4}
+        })))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/embed"))
+        .json(&json!({ "model": "all-minilm", "input": ["a", "b", "c", "d"] }))
+        .send()
+        .await
+        .expect("POST /api/embed malformed");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    assert_eq!(
+        body.get("embeddings"),
+        Some(&json!(["not-an-array", null, [1, "x", 2]])),
+        "malformed embeddings must pass through as today without panicking"
+    );
 }

@@ -403,11 +403,56 @@ impl ResponseTransformer {
             .map(|data_array| {
                 data_array
                     .iter()
-                    .filter_map(|item| item.get("embedding").cloned())
+                    .filter_map(|item| item.get("embedding"))
+                    .map(normalize_embedding)
                     .collect()
             })
             .unwrap_or_default()
     }
+}
+
+/// L2-normalize one embedding vector to unit length.
+///
+/// Ollama documents L2-normalized (unit-length) embeddings
+/// (`api-docs/ollama/api/embed.md:17`); LM Studio forwards whatever its embedder
+/// emits, so both Ollama embedding endpoints enforce the contract here. Values
+/// that are not an array of finite numbers and zero-norm vectors pass through
+/// unchanged. Scaling by the largest magnitude keeps the norm of any finite
+/// vector from overflowing or underflowing.
+fn normalize_embedding(embedding: &Value) -> Value {
+    let Some(mut components) = embedding
+        .as_array()
+        .and_then(|array| {
+            array
+                .iter()
+                .map(Value::as_f64)
+                .collect::<Option<Vec<f64>>>()
+        })
+        .filter(|components| components.iter().all(|value| value.is_finite()))
+    else {
+        return embedding.clone();
+    };
+
+    let max_abs = components
+        .iter()
+        .fold(0.0_f64, |max, &value| max.max(value.abs()));
+    if max_abs <= 0.0 {
+        return embedding.clone();
+    }
+
+    for component in &mut components {
+        *component /= max_abs;
+    }
+    let norm = components
+        .iter()
+        .map(|value| value * value)
+        .sum::<f64>()
+        .sqrt();
+    for component in &mut components {
+        *component /= norm;
+    }
+
+    Value::Array(components.into_iter().map(Value::from).collect())
 }
 
 /// Insert `logprobs` into an Ollama response object when the upstream choice carries them.

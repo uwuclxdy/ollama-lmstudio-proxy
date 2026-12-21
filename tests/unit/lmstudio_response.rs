@@ -987,10 +987,10 @@ fn embeddings_response_shape_matches_ollama_embed_spec() {
         .and_then(|v| v.as_array())
         .expect("embeddings array must exist");
     assert_eq!(embeds.len(), 2);
-    assert_eq!(
-        embeds[0].as_array().unwrap()[0].as_f64(),
-        Some(0.1),
-        "first vector first dim"
+    let first = embeds[0].as_array().unwrap()[0].as_f64().expect("f64");
+    assert!(
+        (first - 0.267_261_241_912_424_4).abs() < 1e-9,
+        "first vector first dim (L2-normalized): got {first}"
     );
     for key in ["total_duration", "load_duration", "prompt_eval_count"] {
         assert!(result.get(key).is_some(), "{key} must be present per spec");
@@ -1076,6 +1076,96 @@ fn embeddings_prompt_eval_count_uses_usage_when_present() {
         Some(42),
         "usage.prompt_tokens must win over the length estimate"
     );
+}
+
+fn assert_components_close(got: &serde_json::Value, expected: &[f64], tolerance: f64) {
+    let components = got.as_array().expect("vector must be a JSON array");
+    assert_eq!(components.len(), expected.len(), "vector width: {got}");
+    for (dim, (component, want)) in components.iter().zip(expected).enumerate() {
+        let value = component
+            .as_f64()
+            .expect("component must be a finite number");
+        assert!(
+            (value - want).abs() < tolerance,
+            "dim {dim}: expected {want}, got {value}"
+        );
+    }
+}
+
+#[test]
+fn embeddings_response_normalizes_vector_to_unit_length() {
+    let lm = json!({
+        "data": [{"embedding": [1, -2, 2]}],
+        "usage": {"prompt_tokens": 3}
+    });
+    let result =
+        ResponseTransformer::convert_to_ollama_embeddings(&lm, "m", &json!("x"), Instant::now());
+    let embeddings = result
+        .get("embeddings")
+        .and_then(|v| v.as_array())
+        .expect("embeddings array must exist");
+    assert_eq!(embeddings.len(), 1);
+    assert_components_close(
+        &embeddings[0],
+        &[
+            0.333_333_333_333_333_3,
+            -0.666_666_666_666_666_6,
+            0.666_666_666_666_666_6,
+        ],
+        1e-9,
+    );
+}
+
+#[test]
+fn embeddings_already_unit_vector_unchanged_and_shape_stable() {
+    let lm = json!({
+        "data": [{"embedding": [0.6, 0.8]}],
+        "usage": {"prompt_tokens": 2}
+    });
+    let result =
+        ResponseTransformer::convert_to_ollama_embeddings(&lm, "m", &json!("x"), Instant::now());
+    let embeddings = result
+        .get("embeddings")
+        .and_then(|v| v.as_array())
+        .expect("embeddings array must exist");
+    assert_eq!(embeddings.len(), 1);
+    assert_components_close(&embeddings[0], &[0.6, 0.8], 1e-12);
+
+    let object = result.as_object().expect("response must be an object");
+    assert_eq!(
+        object.len(),
+        5,
+        "response must carry exactly the five /api/embed keys: {result}"
+    );
+    for key in [
+        "model",
+        "embeddings",
+        "total_duration",
+        "load_duration",
+        "prompt_eval_count",
+    ] {
+        assert!(result.get(key).is_some(), "{key} must be present per spec");
+    }
+    for key in [
+        "prompt_eval_duration",
+        "prompt_eval_cached_count",
+        "eval_count",
+        "eval_duration",
+        "embedding",
+    ] {
+        assert!(
+            result.get(key).is_none(),
+            "{key} must NOT be present on /api/embed (got {result})"
+        );
+    }
+
+    let empty = ResponseTransformer::convert_to_ollama_embeddings(
+        &json!({"data": [], "usage": {"prompt_tokens": 0}}),
+        "m",
+        &json!("x"),
+        Instant::now(),
+    );
+    assert_eq!(empty.get("embeddings"), Some(&json!([])));
 }
 
 #[test]
