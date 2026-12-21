@@ -1,5 +1,9 @@
 name: ci
 
+# `api-docs/` sits on both ignore lists because nothing in the build or the
+# tests reads the mirror. The first test that reads `api-docs/` takes
+# `api-docs/**` off both lists: a mirror-only commit would otherwise land
+# untested.
 on:
   push:
     branches: [main]
@@ -7,11 +11,13 @@ on:
       - "**/*.md"
       - wiki/**
       - docs/**
+      - api-docs/**
   pull_request:
     paths-ignore:
       - "**/*.md"
       - wiki/**
       - docs/**
+      - api-docs/**
 
 # Least-privilege default: read-only token. A job that needs more (e.g. a docker
 # publish job) opts back up with its own `permissions:` block.
