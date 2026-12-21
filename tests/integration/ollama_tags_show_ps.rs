@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use crate::common::spawn_proxy;
+use crate::common::{TestProxy, spawn_proxy};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1476,4 +1476,165 @@ async fn decision_model_with_null_max_context_length_is_listed_and_shown() {
         body["model_info"]["lmstudio.has_vision_adapter"],
         json!(true)
     );
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/show — `licenses` beside the deprecated `license`
+//
+// /api/create stores `license` as the raw JSON value sent; /api/show reports
+// it back per ShowResponse (api-docs/ollama/openapi.yaml): `license` is
+// deprecated but still returned, and `licenses` carries one entry per
+// license. A native-backed model has no license source and reports neither.
+// ---------------------------------------------------------------------------
+
+/// A proxy whose backend lists the one model `llama3.2:3b`, with the alias
+/// `alias:v1` created from it with `license` as its create-time license.
+async fn create_alias_with_license(license: Option<Value>) -> TestProxy {
+    let p = spawn_proxy().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(lms_models(vec![native_model(
+                "llama3.2:3b",
+                "llama",
+                false,
+            )])),
+        )
+        .mount(&p.mock)
+        .await;
+
+    let mut create = json!({"model": "alias:v1", "from": "llama3.2:3b", "stream": false});
+    if let Some(license) = license {
+        create["license"] = license;
+    }
+    let created = p
+        .client
+        .post(p.url("/api/create"))
+        .json(&create)
+        .send()
+        .await
+        .expect("POST /api/create");
+    assert_eq!(created.status(), 200, "create failed: {create}");
+
+    p
+}
+
+/// `POST /api/show` for `alias:v1` at the given verbosity.
+async fn show_alias(p: &TestProxy, verbose: bool) -> Value {
+    let shown = p
+        .client
+        .post(p.url("/api/show"))
+        .json(&json!({"model": "alias:v1", "verbose": verbose}))
+        .send()
+        .await
+        .expect("POST /api/show");
+    assert_eq!(shown.status(), 200);
+    shown.json().await.expect("show body")
+}
+
+#[tokio::test]
+async fn show_alias_with_license_string_reports_licenses() {
+    let p = create_alias_with_license(Some(json!("Apache 2.0"))).await;
+    let body = show_alias(&p, false).await;
+    assert_eq!(body["license"], json!("Apache 2.0"));
+    assert_eq!(body["licenses"], json!(["Apache 2.0"]));
+}
+
+#[tokio::test]
+async fn show_alias_with_license_list_reports_both_keys() {
+    let p = create_alias_with_license(Some(json!(["MIT License", "Apache 2.0"]))).await;
+    let body = show_alias(&p, false).await;
+    assert_eq!(body["licenses"], json!(["MIT License", "Apache 2.0"]));
+    assert_eq!(body["license"], json!("MIT License\nApache 2.0"));
+}
+
+#[tokio::test]
+async fn show_license_list_of_one_or_none_joins_without_newline() {
+    let p = create_alias_with_license(Some(json!(["MIT License"]))).await;
+    let body = show_alias(&p, false).await;
+    assert_eq!(body["license"], json!("MIT License"));
+    assert_eq!(body["licenses"], json!(["MIT License"]));
+
+    let p = create_alias_with_license(Some(json!([]))).await;
+    let body = show_alias(&p, false).await;
+    assert_eq!(body["license"], json!(""));
+    assert_eq!(body["licenses"], json!([]));
+}
+
+#[tokio::test]
+async fn show_license_keys_match_across_verbose() {
+    let p = create_alias_with_license(Some(json!(["MIT License", "Apache 2.0"]))).await;
+    let quiet = show_alias(&p, false).await;
+    let verbose = show_alias(&p, true).await;
+    assert_eq!(quiet["license"], json!("MIT License\nApache 2.0"));
+    assert_eq!(quiet["licenses"], json!(["MIT License", "Apache 2.0"]));
+    assert_eq!(verbose["license"], quiet["license"], "verbose: {verbose}");
+    assert_eq!(verbose["licenses"], quiet["licenses"], "verbose: {verbose}");
+}
+
+#[tokio::test]
+async fn show_alias_without_license_omits_both_keys() {
+    let p = create_alias_with_license(None).await;
+    let body = show_alias(&p, false).await;
+    assert!(body.get("license").is_none(), "{body}");
+    assert!(body.get("licenses").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn show_alias_with_non_text_license_echoes_it_without_licenses() {
+    // Neither a string nor an array of strings: the raw echo stays as it was
+    // and no `licenses` is derived from it.
+    for raw in [
+        json!(42),
+        json!(true),
+        json!({"name": "MIT"}),
+        json!(["MIT License", 2]),
+        json!(null),
+    ] {
+        let p = create_alias_with_license(Some(raw.clone())).await;
+        let body = show_alias(&p, false).await;
+        // `body["license"]` reads a missing key as null, so the raw echo is
+        // pinned through `get`, which tells a present null from no key.
+        assert_eq!(
+            body.get("license"),
+            Some(&raw),
+            "raw echo for {raw}; got {body}"
+        );
+        assert!(
+            body.get("licenses").is_none(),
+            "{raw} must derive no licenses key; got {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn show_native_model_omits_license_keys() {
+    let p = spawn_proxy().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(lms_models(vec![native_model(
+                "llama3.2:3b",
+                "llama",
+                false,
+            )])),
+        )
+        .mount(&p.mock)
+        .await;
+
+    for verbose in [false, true] {
+        let shown = p
+            .client
+            .post(p.url("/api/show"))
+            .json(&json!({"model": "llama3.2:3b", "verbose": verbose}))
+            .send()
+            .await
+            .expect("POST /api/show");
+        assert_eq!(shown.status(), 200);
+        let body: Value = shown.json().await.expect("show body");
+        assert!(body.get("license").is_none(), "verbose {verbose}: {body}");
+        assert!(body.get("licenses").is_none(), "verbose {verbose}: {body}");
+    }
 }

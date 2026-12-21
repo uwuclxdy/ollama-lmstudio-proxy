@@ -85,14 +85,37 @@ pub async fn handle_ollama_show(
         if let Some(system) = &entry.metadata.system_prompt {
             obj.insert("system".to_string(), json!(system));
         }
-        if let Some(license) = &entry.metadata.license {
-            obj.insert("license".to_string(), license.clone());
+        // Only a create-time license reaches here: LM Studio exposes no license
+        // field, so a native-backed model reports neither key.
+        if let Some(stored) = &entry.metadata.license {
+            let (license, licenses) = show_license_keys(stored);
+            obj.insert("license".to_string(), license);
+            if let Some(licenses) = licenses {
+                obj.insert("licenses".to_string(), licenses);
+            }
         }
     }
 
     log_timed(LOG_PREFIX_SUCCESS, "Ollama show", start_time);
     log_handler_io("show", None, Some(&response));
     Ok(json_response(&response))
+}
+
+/// The `license` and `licenses` pair `/api/show` reports for the license value
+/// `/api/create` stored (`ShowResponse`, api-docs/ollama/openapi.yaml): a
+/// string is both keys, an array of strings is `licenses` as-is and `license`
+/// as its entries joined by newlines. Any other shape — a number, a boolean,
+/// an object, `null`, an array holding a non-string — is echoed as `license`
+/// alone: it is not upstream's license text, so there is nothing to list.
+fn show_license_keys(stored: &Value) -> (Value, Option<Value>) {
+    match stored {
+        Value::String(_) => (stored.clone(), Some(json!([stored]))),
+        Value::Array(entries) if entries.iter().all(Value::is_string) => {
+            let texts: Vec<&str> = entries.iter().filter_map(Value::as_str).collect();
+            (texts.join("\n").into(), Some(stored.clone()))
+        }
+        _ => (stored.clone(), None),
+    }
 }
 
 pub async fn handle_ollama_ps(
