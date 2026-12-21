@@ -29,7 +29,12 @@ impl ChunkProcessingState {
     }
 
     pub fn update_finish_reason(&mut self, choice: &Value) {
-        if let Some(reason) = choice.get("finish_reason").and_then(|value| value.as_str()) {
+        // An empty `finish_reason` names no end reason; keep the last real one.
+        if let Some(reason) = choice
+            .get("finish_reason")
+            .and_then(|value| value.as_str())
+            .filter(|reason| !reason.is_empty())
+        {
             self.last_finish_reason = Some(reason.to_string());
         }
     }

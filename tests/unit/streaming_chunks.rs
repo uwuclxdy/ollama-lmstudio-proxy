@@ -215,6 +215,81 @@ fn finish_reason_keeps_last_seen_non_null() {
     assert_eq!(state.finish_reason(), Some("tool_calls"));
 }
 
+fn final_done_reason(choices: &[Value]) -> Option<Value> {
+    let mut state = ChunkProcessingState::default();
+    for choice in choices {
+        drop(process_choice_delta(choice, &mut state));
+    }
+    let final_chunk = create_final_chunk(FinalChunkParams {
+        model_name: "m",
+        duration: Duration::from_millis(10),
+        prompt_tokens_estimate: 10,
+        output_tokens_estimate: 1,
+        is_chat: true,
+        done_reason: state.finish_reason(),
+    });
+    final_chunk.get("done_reason").cloned()
+}
+
+#[test]
+fn done_reason_survives_later_empty_finish_reason() {
+    let choices = [
+        json!({ "delta": {}, "finish_reason": "stop" }),
+        json!({ "delta": {}, "finish_reason": "" }),
+    ];
+    assert_eq!(final_done_reason(&choices), Some(json!("stop")));
+}
+
+#[test]
+fn done_reason_length_survives_later_empty_finish_reason() {
+    let choices = [
+        json!({ "delta": {}, "finish_reason": "length" }),
+        json!({ "delta": {}, "finish_reason": "" }),
+    ];
+    assert_eq!(final_done_reason(&choices), Some(json!("length")));
+}
+
+#[test]
+fn done_reason_absent_when_only_empty_finish_reason_seen() {
+    let choices = [
+        json!({ "delta": { "content": "x" }, "finish_reason": "" }),
+        json!({ "delta": {}, "finish_reason": "" }),
+    ];
+    assert_eq!(final_done_reason(&choices), None);
+}
+
+#[test]
+fn done_reason_survives_null_or_missing_finish_reason() {
+    let choices = [
+        json!({ "delta": {}, "finish_reason": "stop" }),
+        json!({ "delta": { "content": "x" }, "finish_reason": null }),
+        json!({ "delta": { "content": "y" } }),
+    ];
+    assert_eq!(final_done_reason(&choices), Some(json!("stop")));
+}
+
+#[test]
+fn done_reason_later_non_empty_finish_reason_replaces_earlier() {
+    let choices = [
+        json!({ "delta": {}, "finish_reason": "stop" }),
+        json!({ "delta": {}, "finish_reason": "" }),
+        json!({ "delta": {}, "finish_reason": "length" }),
+    ];
+    assert_eq!(final_done_reason(&choices), Some(json!("length")));
+}
+
+#[test]
+fn done_reason_survives_non_string_finish_reason() {
+    let choices = [
+        json!({ "delta": {}, "finish_reason": "stop" }),
+        json!({ "delta": {}, "finish_reason": 7 }),
+        json!({ "delta": {}, "finish_reason": false }),
+        json!({ "delta": {}, "finish_reason": {} }),
+        json!({ "delta": {}, "finish_reason": [] }),
+    ];
+    assert_eq!(final_done_reason(&choices), Some(json!("stop")));
+}
+
 #[test]
 fn extract_first_choice_handles_missing_or_empty() {
     assert!(extract_first_choice(&json!({})).is_none());
