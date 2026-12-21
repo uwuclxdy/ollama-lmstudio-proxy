@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 use crate::check_cancelled;
 use crate::constants::CONTENT_TYPE_JSON;
 use crate::error::ProxyError;
+use crate::http::error::error_chain;
 
 pub struct CancellableRequest<'a> {
     client: &'a reqwest::Client,
@@ -99,7 +100,7 @@ pub async fn handle_json_response(
                             Some(Value::String(message)) => Some(message.clone()),
                             _ => None,
                         }
-                        .unwrap_or_else(|| format!("LM Studio error: {}", status));
+                        .unwrap_or_else(|| format!("LM Studio error: {status}"));
                         Err(ProxyError::new(error_message, status.as_u16()))
                     } else {
                         Ok(json_value)
@@ -118,7 +119,8 @@ pub async fn handle_json_response(
                         ))
                     } else {
                         Err(ProxyError::lm_studio_decode_error(&format!(
-                            "invalid JSON from LM Studio: {}", e
+                            "invalid JSON from LM Studio: {}",
+                            error_chain(&e)
                         )))
                     }
                 }

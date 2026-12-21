@@ -163,7 +163,7 @@ fn resolve_match_result_is_stable_across_input_order() {
 async fn available_models_decode_failure_is_stamped_as_decode() {
     // A 200 whose body is not JSON is an ANSWERED response, so the retry layer
     // must return it verbatim: without the marker its message ("invalid JSON
-    // from /api/v1/models: ...") satisfies the two-word load classifier and the
+    // from /api/v1/models. ...") satisfies the two-word load classifier and the
     // request detours through an explicit load plus the load-timeout sleep.
     let mock = wiremock::MockServer::start().await;
     wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -198,4 +198,104 @@ async fn available_models_decode_failure_is_stamped_as_decode() {
         err.is_decode_failure(),
         "the resolver's decode failure must carry the marker the retry layer reads"
     );
+}
+
+// ─── available-models decode: llmster 0.1.6 capture, and serde's cause ──────
+
+const V1MODELS_LOADED: &str = include_str!("../fixtures/v1models-loaded.json");
+
+// Helper — a resolver against a mock LM Studio serving `body` at the native
+// models path. The server is returned so the caller holds it until the test
+// ends: wiremock pools servers per process and resets a dropped one for the
+// next `MockServer::start()`, which under `cargo test`'s parallel threads can
+// be a sibling test's.
+async fn resolver_serving(body: String) -> (ModelResolver, String, wiremock::MockServer) {
+    let mock = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(LM_STUDIO_NATIVE_MODELS))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+        .mount(&mock)
+        .await;
+    let resolver = ModelResolver::new(
+        mock.uri(),
+        moka::future::Cache::builder().max_capacity(8).build(),
+    );
+    let base_url = mock.uri();
+    (resolver, base_url, mock)
+}
+
+#[tokio::test]
+async fn available_models_decode_accepts_the_llmster_016_loaded_capture() {
+    // Captured from llmster 0.1.6-1 with a model loaded: the instance config
+    // reports "flash_attention": "auto".
+    let (resolver, _, _mock) = resolver_serving(V1MODELS_LOADED.to_string()).await;
+    let resolved = resolver
+        .resolve_model_name(
+            "smollm2-360m-instruct",
+            &reqwest::Client::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("a loaded instance's flash_attention \"auto\" must decode");
+    assert_eq!(resolved, "smollm2-360m-instruct");
+}
+
+#[tokio::test]
+async fn available_models_decode_failure_carries_serdes_cause_for_a_json_body() {
+    // The body parses as JSON; the typed decode fails on one field.
+    let body = V1MODELS_LOADED.replace(r#""flash_attention": "auto""#, r#""flash_attention": 1"#);
+    let (resolver, base_url, _mock) = resolver_serving(body).await;
+    let err = resolver
+        .get_all_models(&reqwest::Client::new(), CancellationToken::new())
+        .await
+        .expect_err("a number where true, false or \"auto\" is expected fails the decode");
+    assert_eq!(
+        err.message,
+        format!(
+            "invalid JSON from {LM_STUDIO_NATIVE_MODELS}. Ensure LM Studio 0.4.0+ is running: \
+             error decoding response body for url ({base_url}{LM_STUDIO_NATIVE_MODELS}): \
+             invalid type: integer `1`, expected true, false or \"auto\" at line 39 column 32"
+        )
+    );
+    assert_eq!(err.status_code, 500);
+    assert!(err.is_decode_failure());
+}
+
+#[tokio::test]
+async fn available_models_decode_failure_carries_serdes_cause_for_a_non_json_body() {
+    let (resolver, base_url, _mock) = resolver_serving("<html>not json</html>".to_string()).await;
+    let err = resolver
+        .get_all_models(&reqwest::Client::new(), CancellationToken::new())
+        .await
+        .expect_err("a body that is not JSON fails the decode");
+    assert_eq!(
+        err.message,
+        format!(
+            "invalid JSON from {LM_STUDIO_NATIVE_MODELS}. Ensure LM Studio 0.4.0+ is running: \
+             error decoding response body for url ({base_url}{LM_STUDIO_NATIVE_MODELS}): \
+             expected value at line 1 column 1"
+        )
+    );
+}
+
+#[tokio::test]
+async fn resolve_keeps_a_decode_failure_verbatim_when_its_cause_names_404() {
+    // The 404 wording in `resolve_model_name` is for a native API that is not
+    // there. A decode failure is an answered response whatever its cause says,
+    // so it must keep the 500 and the marker the retry layer reads.
+    let body = V1MODELS_LOADED.replace(
+        r#""flash_attention": "auto""#,
+        r#""flash_attention": "404""#,
+    );
+    let (resolver, _, _mock) = resolver_serving(body).await;
+    let err = resolver
+        .resolve_model_name(
+            "smollm2-360m-instruct",
+            &reqwest::Client::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("a string where true, false or \"auto\" is expected fails the decode");
+    assert_eq!(err.status_code, 500, "got {}", err.message);
+    assert!(err.is_decode_failure(), "got {}", err.message);
 }

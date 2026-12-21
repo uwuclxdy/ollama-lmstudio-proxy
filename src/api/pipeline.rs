@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::constants::{LM_STUDIO_NATIVE_MODELS, LM_STUDIO_NATIVE_UNLOAD, LOG_PREFIX_SUCCESS};
 use crate::error::ProxyError;
+use crate::http::error::error_chain;
 use crate::lmstudio::keep_alive::{proactive_evict_if_unloaded, spawn_model_unload_if_needed};
 use crate::logging::log_timed;
 use crate::model::ModelResolver;
@@ -94,14 +95,16 @@ impl ChatLikeCall<'_> {
                                 .await;
                             }
                             Err(e) => log::debug!(
-                                "auto-evict: could not resolve key for '{}', skipping: {}",
-                                ollama_model_name,
+                                "auto-evict: could not resolve key for '{ollama_model_name}', skipping: {}",
                                 e.message
                             ),
                         }
                     }
                     Err(e) => {
-                        log::warn!("auto-evict: parse models response failed, skipping: {}", e)
+                        log::warn!(
+                            "auto-evict: parse models response failed, skipping: {}",
+                            error_chain(&e)
+                        )
                     }
                 },
                 Err(e) => log::warn!("auto-evict: fetch models failed, skipping: {}", e),
@@ -135,8 +138,7 @@ impl ChatLikeCall<'_> {
             {
                 Ok(lm_key) => context.load_tracker.record(&lm_key, intent),
                 Err(e) => log::debug!(
-                    "load-tracker: could not resolve key for '{}', skipping: {}",
-                    ollama_model_name,
+                    "load-tracker: could not resolve key for '{ollama_model_name}', skipping: {}",
                     e.message
                 ),
             }

@@ -1,4 +1,7 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::de::{self, Unexpected};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -108,11 +111,68 @@ pub struct NativeQuantization {
     pub bits_per_weight: Option<f64>,
 }
 
+/// Flash-attention state of a loaded instance as `/api/v1/models` reports it.
+///
+/// llmster `0.1.6-1` is the first release sending `"auto"`; the vendored
+/// `api-docs/lmstudio/1_developer/2_rest/list.md` still documents a boolean.
+/// Any value other than `true`, `false` or `"auto"` fails the decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashAttention {
+    Enabled,
+    Disabled,
+    Auto,
+}
+
+impl<'de> Deserialize<'de> for FlashAttention {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FlashAttentionVisitor;
+
+        impl de::Visitor<'_> for FlashAttentionVisitor {
+            type Value = FlashAttention;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("true, false or \"auto\"")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(if v {
+                    FlashAttention::Enabled
+                } else {
+                    FlashAttention::Disabled
+                })
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "auto" {
+                    Ok(FlashAttention::Auto)
+                } else {
+                    Err(E::invalid_value(Unexpected::Str(v), &self))
+                }
+            }
+        }
+
+        // The wire value is a bool or a string, so the deserializer must look
+        // at the token: `deserialize_any` wants a self-describing format, which
+        // every body decoded here (JSON) is.
+        deserializer.deserialize_any(FlashAttentionVisitor)
+    }
+}
+
+impl Serialize for FlashAttention {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Enabled => serializer.serialize_bool(true),
+            Self::Disabled => serializer.serialize_bool(false),
+            Self::Auto => serializer.serialize_str("auto"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct NativeLoadedInstanceConfig {
     pub context_length: Option<u64>,
     #[serde(default)]
-    pub flash_attention: Option<bool>,
+    pub flash_attention: Option<FlashAttention>,
     #[serde(default)]
     pub eval_batch_size: Option<u64>,
     #[serde(default)]
@@ -136,6 +196,10 @@ pub struct NativeModelsResponse {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is one backend-reported capability flag the Ollama serializers read on its own"
+)]
 pub struct ModelInfo {
     pub id: String,
     pub ollama_name: String,
@@ -168,7 +232,7 @@ pub struct ModelInfo {
     pub has_vision_adapter: Option<bool>,
     /// Tuning values read from the first loaded instance's `config` (only Some
     /// when the model is loaded and LM Studio reported the field).
-    pub loaded_flash_attention: Option<bool>,
+    pub loaded_flash_attention: Option<FlashAttention>,
     pub loaded_eval_batch_size: Option<u64>,
     pub loaded_parallel: Option<u64>,
     pub loaded_offload_kv_cache: Option<bool>,

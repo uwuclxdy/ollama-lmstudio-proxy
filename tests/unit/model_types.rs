@@ -47,7 +47,7 @@ fn loaded_instance(ctx: Option<u64>) -> NativeLoadedInstance {
 /// A loaded instance carrying the full tuning config from /api/v1/models.
 fn loaded_instance_full(
     ctx: Option<u64>,
-    flash_attention: Option<bool>,
+    flash_attention: Option<FlashAttention>,
     eval_batch_size: Option<u64>,
     parallel: Option<u64>,
 ) -> NativeLoadedInstance {
@@ -1498,7 +1498,7 @@ fn show_verbose_model_info_includes_loaded_tuning() {
     let mut n = native("publisher/model");
     n.loaded_instances.push(loaded_instance_full(
         Some(8192),
-        Some(true),
+        Some(FlashAttention::Enabled),
         Some(512),
         Some(4),
     ));
@@ -1541,7 +1541,7 @@ fn show_concise_model_info_never_includes_tuning() {
     let mut n = native("publisher/model");
     n.loaded_instances.push(loaded_instance_full(
         Some(8192),
-        Some(true),
+        Some(FlashAttention::Enabled),
         Some(512),
         Some(4),
     ));
@@ -1644,4 +1644,174 @@ fn model_info_surfaces_variants_and_offload_in_verbose_map() {
         model_info["lmstudio.selected_variant"],
         serde_json::json!("qwen/qwen3.6-27b@q4_k_m")
     );
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// /api/v1/models as llmster 0.1.6-1 serves it (captured 2026-12-20): a loaded
+//           instance's config carries "flash_attention": "auto".
+// ════════════════════════════════════════════════════════════════════════════
+
+const V1MODELS_LOADED: &str = include_str!("../fixtures/v1models-loaded.json");
+const V1MODELS_NOT_LOADED: &str = include_str!("../fixtures/v1models-notloaded.json");
+
+const SMOLLM2: &str = "smollm2-360m-instruct";
+
+/// The loaded capture with its `flash_attention` value swapped for `value`.
+fn loaded_capture_with_flash(value: &str) -> String {
+    V1MODELS_LOADED.replace(
+        r#""flash_attention": "auto""#,
+        &format!(r#""flash_attention": {value}"#),
+    )
+}
+
+fn smollm2_entry(fixture: &str) -> ModelInfo {
+    let response: NativeModelsResponse =
+        serde_json::from_str(fixture).expect("the capture deserializes");
+    let entry = response
+        .models
+        .iter()
+        .find(|m| m.key == SMOLLM2)
+        .expect("the capture lists the chat model");
+    ModelInfo::from_native_data(entry)
+}
+
+#[test]
+fn v1models_captures_match_their_captured_bytes() {
+    assert_eq!(
+        hex::encode(Sha256::digest(V1MODELS_LOADED)),
+        "93e22e8d6d5d0fc988b6a688e41d64bb35acecd79f1b6f58496c88f7d8051b10"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(V1MODELS_NOT_LOADED)),
+        "ccbc24e260f5acf2830f5c1c4d117bc849bc27dae203b8001b643d92f94af941"
+    );
+}
+
+#[test]
+fn v1models_captures_deserialize_loaded_or_not() {
+    let loaded: NativeModelsResponse =
+        serde_json::from_str(V1MODELS_LOADED).expect("the loaded capture deserializes");
+    let not_loaded: NativeModelsResponse =
+        serde_json::from_str(V1MODELS_NOT_LOADED).expect("the not-loaded capture deserializes");
+    let keys = [
+        "text-embedding-nomic-embed-text-v1.5@q4_0",
+        SMOLLM2,
+        "text-embedding-nomic-embed-text-v1.5@q4_k_m",
+    ];
+    let loaded_keys: Vec<&str> = loaded.models.iter().map(|m| m.key.as_str()).collect();
+    let not_loaded_keys: Vec<&str> = not_loaded.models.iter().map(|m| m.key.as_str()).collect();
+    assert_eq!(loaded_keys, keys);
+    assert_eq!(not_loaded_keys, keys);
+}
+
+#[test]
+fn from_native_data_reads_tuning_from_the_loaded_capture() {
+    let info = smollm2_entry(V1MODELS_LOADED);
+    assert!(info.is_loaded);
+    assert_eq!(info.loaded_parallel, Some(4));
+    assert_eq!(info.loaded_eval_batch_size, Some(2048));
+    assert_eq!(info.loaded_offload_kv_cache, Some(true));
+    assert_eq!(info.loaded_flash_attention, Some(FlashAttention::Auto));
+}
+
+#[test]
+fn from_native_data_reports_no_tuning_for_the_not_loaded_capture() {
+    let info = smollm2_entry(V1MODELS_NOT_LOADED);
+    assert!(!info.is_loaded);
+    assert_eq!(info.loaded_parallel, None);
+    assert_eq!(info.loaded_eval_batch_size, None);
+    assert_eq!(info.loaded_offload_kv_cache, None);
+    assert_eq!(info.loaded_flash_attention, None);
+}
+
+#[test]
+fn show_verbose_reports_auto_flash_attention_from_the_loaded_capture() {
+    let mi = &smollm2_entry(V1MODELS_LOADED).to_show_response(None, true)["model_info"];
+    assert_eq!(mi["lmstudio.flash_attention"], json!("auto"));
+    assert_eq!(mi["lmstudio.eval_batch_size"], json!(2048));
+    assert_eq!(mi["lmstudio.parallel"], json!(4));
+}
+
+#[test]
+fn show_verbose_keeps_the_wire_value_for_false_and_auto_flash_attention() {
+    let cases = [
+        (FlashAttention::Disabled, json!(false)),
+        (FlashAttention::Auto, json!("auto")),
+    ];
+    for (state, wire) in cases {
+        let mut n = native("publisher/model");
+        n.loaded_instances.push(loaded_instance_full(
+            Some(8192),
+            Some(state),
+            Some(2048),
+            Some(4),
+        ));
+        let mi = &ModelInfo::from_native_data(&n).to_show_response(None, true)["model_info"];
+        assert_eq!(
+            mi["lmstudio.flash_attention"], wire,
+            "wire value for {state:?}"
+        );
+    }
+}
+
+#[test]
+fn show_verbose_omits_flash_attention_reported_as_null() {
+    let info = smollm2_entry(&loaded_capture_with_flash("null"));
+    assert_eq!(info.loaded_flash_attention, None);
+    let mi = &info.to_show_response(None, true)["model_info"];
+    assert!(mi.get("lmstudio.flash_attention").is_none());
+    // The rest of the loaded config still surfaces.
+    assert_eq!(mi["lmstudio.eval_batch_size"], json!(2048));
+}
+
+#[test]
+fn flash_attention_decode_maps_the_wire_booleans() {
+    let cases = [
+        ("true", FlashAttention::Enabled),
+        ("false", FlashAttention::Disabled),
+    ];
+    for (value, state) in cases {
+        let info = smollm2_entry(&loaded_capture_with_flash(value));
+        assert_eq!(
+            info.loaded_flash_attention,
+            Some(state),
+            "wire value {value}"
+        );
+    }
+}
+
+#[test]
+fn flash_attention_decode_refuses_every_other_value_naming_it() {
+    let cases = [
+        (
+            "1",
+            "invalid type: integer `1`, expected true, false or \"auto\"",
+        ),
+        (
+            "1.5",
+            "invalid type: floating point `1.5`, expected true, false or \"auto\"",
+        ),
+        ("{}", "invalid type: map, expected true, false or \"auto\""),
+        (
+            "[true]",
+            "invalid type: sequence, expected true, false or \"auto\"",
+        ),
+        (
+            "\"yes\"",
+            "invalid value: string \"yes\", expected true, false or \"auto\"",
+        ),
+        (
+            "\"Auto\"",
+            "invalid value: string \"Auto\", expected true, false or \"auto\"",
+        ),
+        (
+            "\"true\"",
+            "invalid value: string \"true\", expected true, false or \"auto\"",
+        ),
+    ];
+    for (value, cause) in cases {
+        let err = serde_json::from_str::<NativeModelsResponse>(&loaded_capture_with_flash(value))
+            .expect_err("only true, false and \"auto\" decode");
+        assert!(err.to_string().starts_with(cause), "{value}: {err}");
+    }
 }

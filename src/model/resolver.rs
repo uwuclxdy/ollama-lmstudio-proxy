@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use crate::constants::{ERROR_LM_STUDIO_UNAVAILABLE, LM_STUDIO_NATIVE_MODELS, LOG_PREFIX_SUCCESS};
 use crate::error::ProxyError;
 use crate::http::CancellableRequest;
+use crate::http::error::error_chain;
 use crate::logging::log_timed;
 use crate::model::matcher::{ModelMatchView, find_best_match};
 use crate::model::naming::clean_model_name;
@@ -35,18 +36,11 @@ impl ModelResolver {
         let cleaned_ollama_request = clean_model_name(ollama_model_name_requested).to_string();
 
         if let Some(cached_lm_studio_id) = self.cache.get(&cleaned_ollama_request).await {
-            log::debug!(
-                "cache hit: '{}' -> '{}'",
-                cleaned_ollama_request,
-                cached_lm_studio_id
-            );
+            log::debug!("cache hit: '{cleaned_ollama_request}' -> '{cached_lm_studio_id}'");
             return Ok(cached_lm_studio_id);
         }
 
-        log::debug!(
-            "cache miss, fetching '{}' from LM Studio",
-            cleaned_ollama_request
-        );
+        log::debug!("cache miss, fetching '{cleaned_ollama_request}' from LM Studio");
 
         match self.get_available_models(client, cancellation_token).await {
             Ok(available_models) => {
@@ -67,32 +61,31 @@ impl ModelResolver {
                     log_timed(
                         LOG_PREFIX_SUCCESS,
                         &format!(
-                            "resolved: '{}' -> '{}' ({})",
-                            cleaned_ollama_request, matched_model.id, matched_model.state
+                            "resolved: '{cleaned_ollama_request}' -> '{}' ({})",
+                            matched_model.id, matched_model.state
                         ),
                         start_time,
                     );
                     Ok(matched_model.id)
                 } else {
                     Err(ProxyError::not_found(&format!(
-                        "model '{}' not found in LM Studio. Available models can be listed via /api/tags",
-                        cleaned_ollama_request
+                        "model '{cleaned_ollama_request}' not found in LM Studio. Available models can be listed via /api/tags"
                     )))
                 }
             }
-            Err(e) => {
-                if e.message.contains("404") || e.message.contains("not found") {
-                    Err(ProxyError::new(
-                        format!(
-                            "LM Studio native API not available. Please update to LM Studio 0.4.0+. Original error: {}",
-                            e.message
-                        ),
-                        503,
-                    ))
-                } else {
-                    Err(e)
-                }
+            // A decode failure is an answered response whatever its text says:
+            // it keeps the marker the retry layer reads.
+            Err(e) if e.is_decode_failure() => Err(e),
+            Err(e) if e.message.contains("404") || e.message.contains("not found") => {
+                Err(ProxyError::new(
+                    format!(
+                        "LM Studio native API not available. Please update to LM Studio 0.4.0+. Original error: {}",
+                        e.message
+                    ),
+                    503,
+                ))
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -112,9 +105,8 @@ impl ModelResolver {
         if !response.status().is_success() {
             return Err(ProxyError::new(
                 format!(
-                    "native API error ({}): {}. Ensure LM Studio 0.4.0+ is installed",
-                    response.status(),
-                    ERROR_LM_STUDIO_UNAVAILABLE
+                    "native API error ({}): {ERROR_LM_STUDIO_UNAVAILABLE}. Ensure LM Studio 0.4.0+ is installed",
+                    response.status()
                 ),
                 response.status().as_u16(),
             ));
@@ -122,8 +114,8 @@ impl ModelResolver {
 
         let native_response = response.json::<NativeModelsResponse>().await.map_err(|e| {
             ProxyError::lm_studio_decode_error(&format!(
-                "invalid JSON from {}: {}. Ensure LM Studio 0.4.0+ is running",
-                LM_STUDIO_NATIVE_MODELS, e
+                "invalid JSON from {LM_STUDIO_NATIVE_MODELS}. Ensure LM Studio 0.4.0+ is running: {}",
+                error_chain(&e)
             ))
         })?;
 
