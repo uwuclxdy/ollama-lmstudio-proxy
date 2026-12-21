@@ -46,6 +46,9 @@ fn web_client() -> &'static reqwest::Client {
 
 /// Fetch `body.url`, returning `{title, content (markdown), links}`.
 ///
+/// `links` is `null` when no links are available, matching `WebFetchResponse`
+/// in `api-docs/ollama/openapi.yaml`.
+///
 /// `allow_private_fetch` comes from the per-proxy `Config`; when false (default)
 /// the SSRF guard rejects private/loopback/link-local targets.
 pub async fn handle_web_fetch(
@@ -108,7 +111,7 @@ pub async fn handle_web_fetch(
         return Ok(json_response(&json!({
             "title": "",
             "content": body_text,
-            "links": [],
+            "links": null,
         })));
     }
 
@@ -121,6 +124,7 @@ pub async fn handle_web_fetch(
         .convert(&body_text)
         .unwrap_or_default();
     let links = extract_links(&body_text, &final_url);
+    let links = (!links.is_empty()).then_some(links);
 
     Ok(json_response(&json!({
         "title": title,

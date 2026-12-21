@@ -45,6 +45,11 @@ async fn web_fetch_returns_title_content_and_links() {
         content.contains("Heading"),
         "markdown content should include the heading: {content}"
     );
+    assert_eq!(
+        content,
+        "Test & Page\n\n# Heading\n\nSome text.\n\n[Rel](/relative) [Ext](https://external.example/x) [Frag](#frag) [Mail](mailto:a@b.com)",
+        "HTML content must stay byte-identical; got {body}"
+    );
 
     let links: Vec<String> = body["links"]
         .as_array()
@@ -67,6 +72,14 @@ async fn web_fetch_returns_title_content_and_links() {
             .iter()
             .any(|l| l.contains("mailto") || l.contains('#')),
         "mailto/fragment links must be dropped: {links:?}"
+    );
+    assert_eq!(
+        links,
+        vec![
+            format!("{}/relative", p.mock.uri()),
+            "https://external.example/x".to_string(),
+        ],
+        "links must be the same ordered array of absolute http(s) URLs; got {links:?}"
     );
 }
 
@@ -226,9 +239,14 @@ async fn web_fetch_json_body_returned_verbatim_not_markdownified() {
         "a non-HTML body must pass through verbatim, not html→markdown escaped; got {body}"
     );
     assert_eq!(body["title"], json!(""));
-    assert!(
-        body["links"].as_array().expect("links array").is_empty(),
-        "non-HTML body has no links to extract; got {body}"
+    assert_eq!(
+        body,
+        json!({
+            "title": "",
+            "content": json_payload,
+            "links": null,
+        }),
+        "a non-HTML body must pass through verbatim with links: null; got {body}"
     );
 }
 
@@ -301,5 +319,71 @@ async fn web_fetch_missing_content_type_is_markdownified() {
     assert!(
         content.contains("Heading"),
         "markdown content missing: {content}"
+    );
+}
+
+// An HTML page without anchors has no links available: `links` is null, and
+// `title`/`content` are unchanged.
+#[tokio::test]
+async fn web_fetch_html_without_anchors_returns_null_links() {
+    let p = spawn_proxy().await;
+    let page = r#"<html><head><title>Quiet Page</title></head><body><h1>Quiet</h1><p>No anchors here.</p></body></html>"#;
+    Mock::given(method("GET"))
+        .and(path("/quiet"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(page.as_bytes(), "text/html"))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/web_fetch"))
+        .json(&json!({ "url": format!("{}/quiet", p.mock.uri()) }))
+        .send()
+        .await
+        .expect("POST /api/web_fetch no anchors");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    assert_eq!(
+        body,
+        json!({
+            "title": "Quiet Page",
+            "content": "Quiet Page\n\n# Quiet\n\nNo anchors here.",
+            "links": null,
+        }),
+        "an HTML page without anchors must keep title/content and report links: null; got {body}"
+    );
+}
+
+// Anchors that all filter out (fragment, mailto:, non-http schemes, empty)
+// leave no links available, so `links` is null.
+#[tokio::test]
+async fn web_fetch_html_with_only_filtered_anchors_returns_null_links() {
+    let p = spawn_proxy().await;
+    let page = r##"<html><head><title>Filtered Links</title></head><body><a href="#section">fragment</a><a href="mailto:someone@example.com">mail</a><a href="tel:+15555">tel</a><a href="javascript:void(0)">js</a><a href="ftp://example.com/file">ftp</a><a href="">empty</a></body></html>"##;
+    Mock::given(method("GET"))
+        .and(path("/filtered"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(page.as_bytes(), "text/html"))
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/api/web_fetch"))
+        .json(&json!({ "url": format!("{}/filtered", p.mock.uri()) }))
+        .send()
+        .await
+        .expect("POST /api/web_fetch filtered anchors");
+
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json body");
+    assert_eq!(
+        body,
+        json!({
+            "title": "Filtered Links",
+            "content": "Filtered Links\n\n[fragment](#section)[mail](mailto:someone@example.com)[tel](tel:+15555)[js](javascript:void\\(0\\))[ftp](ftp://example.com/file)[empty]()",
+            "links": null,
+        }),
+        "an HTML page whose anchors all filter out must keep title/content and report links: null; got {body}"
     );
 }
