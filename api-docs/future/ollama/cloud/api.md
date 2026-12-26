@@ -16,6 +16,8 @@ agent:
 
 Create an API key to call cloud models directly through `https://ollama.com/api`. A local Ollama installation is not required.
 
+If you have Ollama installed, you can [sign in and use a cloud model](https://docs.ollama.com/cloud/models.md) through your local server without creating or sending an API key. Ollama handles authentication and runs inference in the cloud.
+
 ## Create a key
 
 1. Sign in to [Ollama](https://ollama.com/signin).

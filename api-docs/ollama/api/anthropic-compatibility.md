@@ -314,8 +314,16 @@ See the [Claude Code guide](https://docs.ollama.com/integrations/claude-code.md)
 * [x] `role`
 * [x] `model`
 * [x] `content` (text, tool\_use, thinking blocks)
-* [x] `stop_reason` (end\_turn, max\_tokens, tool\_use)
+* [x] `stop_reason` (end\_turn, max\_tokens, model\_context\_window\_exceeded, tool\_use)
 * [x] `usage` (input\_tokens, output\_tokens)
+
+#### Context limits
+
+For local models, `/v1/messages` keeps the full conversation. If the prompt leaves no room for a response in the [context window](https://docs.ollama.com/context-length.md), Ollama returns HTTP 400 with an `invalid_request_error` and a `prompt is too long` message. This also applies when `stream` is enabled.
+
+If the prompt fits, generation can start even when `max_tokens` exceeds the remaining space. If the window fills first, Ollama returns the partial response with `stop_reason` set to `model_context_window_exceeded`. Reaching the requested output limit returns `max_tokens`. In a stream, the final `message_delta` event carries the stop reason.
+
+If web search results leave no room to continue, Ollama returns the completed search results with `stop_reason` set to `model_context_window_exceeded`. The client can compact the conversation and retry.
 
 #### Streaming events
 
