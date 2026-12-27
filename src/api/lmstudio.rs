@@ -14,12 +14,13 @@ use crate::api::retry::with_retry_and_cancellation;
 use crate::constants::{LOG_PREFIX_INFO, LOG_PREFIX_SUCCESS};
 use crate::error::ProxyError;
 use crate::http::body::{parse_json_body_template, prepare_request_body};
-use crate::http::{build_forward_headers, client::CancellableRequest};
+use crate::http::{build_forward_headers, client::CancellableRequest, json_as_i64};
 use crate::logging::{LogConfig, format_duration, log_request, log_timed};
 use crate::model::ModelResolver;
 use crate::storage::{VirtualModelEntry, VirtualModelStore};
 use crate::streaming::{
     PassthroughProtocol, handle_passthrough_streaming_response, is_streaming_request,
+    rewrite_anthropic_stop_reason_body,
 };
 
 pub struct LmStudioPassthroughRequest {
@@ -131,11 +132,11 @@ pub async fn handle_lmstudio_passthrough(
                     endpoint = format!("/v1/models/{}", resolved_model);
                 }
 
-                // `/v1/models` is the one passthrough response the proxy
-                // rewrites: a `/api/copy` alias exists only in the proxy's
-                // store, so the listing must merge it in the way `/api/tags`
-                // already does for Ollama clients. Every other path — the
-                // per-segment `/v1/models/{id}` included — forwards verbatim.
+                // GET `/v1/models` merges the proxy's `/api/copy` aliases into
+                // LM Studio's listing: an alias exists only in the proxy's
+                // store, so the listing must include it in the way `/api/tags`
+                // already does for Ollama clients. No other path gets the
+                // listing merge — the per-segment `/v1/models/{id}` included.
                 let virtual_models = (method == http::Method::GET && endpoint == "/v1/models")
                     .then(|| Arc::clone(&context.virtual_models));
 
@@ -281,6 +282,7 @@ async fn forward_json_body_request(
         stream_timeout_seconds,
     } = req;
     let is_streaming = is_streaming_request(&body_json);
+    let anthropic_max_tokens = anthropic_messages_max_tokens(&method, endpoint, &body_json);
     let prepared_body = prepare_request_body(Some(body_json), body_bytes)?;
 
     let forward_headers = build_forward_headers(headers, prepared_body.is_json);
@@ -314,6 +316,7 @@ async fn forward_json_body_request(
         is_streaming,
         transcode_base64,
         protocol,
+        anthropic_max_tokens,
         cancellation_token,
         stream_timeout_seconds,
     )
@@ -349,6 +352,7 @@ async fn route_response(
     is_streaming: bool,
     transcode_base64: bool,
     protocol: PassthroughProtocol,
+    anthropic_max_tokens: Option<i64>,
     cancellation_token: CancellationToken,
     stream_timeout_seconds: u64,
 ) -> Result<axum::response::Response, ProxyError> {
@@ -369,20 +373,33 @@ async fn route_response(
             protocol,
             cancellation_token,
             stream_timeout_seconds,
+            anthropic_max_tokens,
         )
         .await
     } else {
-        route_non_streaming_response(response, transcode_base64, cancellation_token).await
+        route_non_streaming_response(
+            response,
+            transcode_base64,
+            anthropic_max_tokens,
+            cancellation_token,
+        )
+        .await
     }
 }
 
 async fn route_non_streaming_response(
     response: reqwest::Response,
     transcode_base64: bool,
+    anthropic_max_tokens: Option<i64>,
     _cancellation_token: CancellationToken,
 ) -> Result<axum::response::Response, ProxyError> {
     if transcode_base64 && response.status().is_success() {
         return transcode_embeddings_base64(response).await;
+    }
+    if let Some(requested_max_tokens) = anthropic_max_tokens
+        && response.status().is_success()
+    {
+        return rewrite_anthropic_stop_reason_response(response, requested_max_tokens).await;
     }
     if LogConfig::get().debug_enabled {
         log::debug!("passthrough response: (verbatim)");
@@ -417,6 +434,43 @@ async fn transcode_embeddings_base64(response: reqwest::Response) -> Result<Resp
     }
 
     Ok(crate::http::json_response(&body))
+}
+
+/// The client's positive `max_tokens` on the exact `/v1/messages` POST route;
+/// every other route, or a missing, non-integer or non-positive limit, leaves
+/// the stop reason unrewritten.
+fn anthropic_messages_max_tokens(
+    method: &http::Method,
+    endpoint: &str,
+    body_json: &Value,
+) -> Option<i64> {
+    if *method != http::Method::POST || endpoint != "/v1/messages" {
+        return None;
+    }
+    body_json
+        .get("max_tokens")
+        .and_then(json_as_i64)
+        .filter(|limit| *limit > 0)
+}
+
+/// Rewrite a `/v1/messages` response body's stop reason when LM Studio
+/// reported `max_tokens` for a response that stopped short of the client's
+/// requested output limit; a body the rewrite does not apply to keeps the
+/// backend's exact bytes.
+async fn rewrite_anthropic_stop_reason_response(
+    response: reqwest::Response,
+    requested_max_tokens: i64,
+) -> Result<Response, ProxyError> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| ProxyError::bad_gateway(&format!("messages response body unreadable: {e}")))?;
+    let payload = rewrite_anthropic_stop_reason_body(&body, requested_max_tokens)
+        .map(Bytes::from)
+        .unwrap_or(body);
+    Ok(rebuild_passthrough_response(status, headers, payload))
 }
 
 fn determine_passthrough_endpoint_url(

@@ -9,19 +9,28 @@ use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use crate::common::spawn_proxy;
+use crate::common::{spawn_proxy, spawn_proxy_against_backend};
 
 /// Mount a GET /api/v1/models stub returning a single model whose key contains `model_key`.
 async fn mount_native_models(p: &crate::common::TestProxy, model_key: &str) {
+    mount_native_models_for(p, &[model_key]).await;
+}
+
+/// Mount a GET /api/v1/models stub listing one key per entry.
+async fn mount_native_models_for(p: &crate::common::TestProxy, model_keys: &[&str]) {
+    let models: Vec<serde_json::Value> = model_keys
+        .iter()
+        .map(|model_key| {
+            json!({"key": model_key, "type": "llm", "publisher": "meta",
+                   "architecture": "llama", "format": "gguf",
+                   "quantization": {"name": "Q4_K_M", "bits_per_weight": 4.5},
+                   "max_context_length": 8192, "loaded_instances": [],
+                   "capabilities": {"vision": false, "trained_for_tool_use": false}})
+        })
+        .collect();
     Mock::given(method("GET"))
         .and(path("/api/v1/models"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "models": [{"key": model_key, "type": "llm", "publisher": "meta",
-                        "architecture": "llama", "format": "gguf",
-                        "quantization": {"name": "Q4_K_M", "bits_per_weight": 4.5},
-                        "max_context_length": 8192, "loaded_instances": [],
-                        "capabilities": {"vision": false, "trained_for_tool_use": false}}]
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "models": models })))
         .mount(&p.mock)
         .await;
 }
@@ -426,6 +435,725 @@ async fn anthropic_messages_backend_error_propagated() {
     assert_eq!(resp.status(), 400);
     let body: serde_json::Value = resp.json().await.expect("json body");
     assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+const ANTHROPIC_MODEL_KEY: &str = "ibm/granite-4-micro";
+
+fn anthropic_message_response(
+    model: &str,
+    stop_reason: &str,
+    usage: Option<serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "id": "msg_anthropic",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "partial" }],
+        "model": model,
+        "stop_reason": stop_reason
+    });
+    if let Some(usage) = usage {
+        body.as_object_mut()
+            .expect("message response object")
+            .insert("usage".to_string(), usage);
+    }
+    body
+}
+
+fn anthropic_stream_events(output_tokens: u64) -> Vec<(String, serde_json::Value)> {
+    vec![
+        (
+            "message_start".to_string(),
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_stream",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": ANTHROPIC_MODEL_KEY,
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 4000, "output_tokens": 1 }
+                }
+            }),
+        ),
+        (
+            "content_block_start".to_string(),
+            json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            }),
+        ),
+        (
+            "content_block_delta".to_string(),
+            json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "partial" }
+            }),
+        ),
+        (
+            "content_block_stop".to_string(),
+            json!({ "type": "content_block_stop", "index": 0 }),
+        ),
+        (
+            "message_delta".to_string(),
+            json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "max_tokens", "stop_sequence": null },
+                "usage": { "input_tokens": 4000, "output_tokens": output_tokens }
+            }),
+        ),
+        (
+            "message_stop".to_string(),
+            json!({ "type": "message_stop" }),
+        ),
+    ]
+}
+
+fn render_anthropic_stream(events: &[(String, serde_json::Value)]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for (event, data) in events {
+        write!(out, "event: {event}\ndata: {data}\n\n").expect("writing to a String cannot fail");
+    }
+    out.into_bytes()
+}
+
+fn split_sse_frames(stream: &[u8]) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = stream[start..].windows(2).position(|pair| pair == b"\n\n") {
+        let end = start + rel + 2;
+        frames.push(stream[start..end].to_vec());
+        start = end;
+    }
+    if start < stream.len() {
+        frames.push(stream[start..].to_vec());
+    }
+    frames
+}
+
+fn sse_event_name(frame: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(frame).ok()?;
+    text.lines()
+        .find_map(|line| line.strip_prefix("event: ").map(str::to_string))
+}
+
+fn sse_data_json(frame: &[u8]) -> serde_json::Value {
+    let text = std::str::from_utf8(frame).expect("utf8 frame");
+    let data = text
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("frame carries a data line");
+    serde_json::from_str(data).expect("frame data is JSON")
+}
+
+fn assert_anthropic_stream_rewrote_message_delta(stub_stream: &[u8], proxy_stream: &[u8]) {
+    let stub_frames = split_sse_frames(stub_stream);
+    let proxy_frames = split_sse_frames(proxy_stream);
+    assert_eq!(
+        proxy_frames.len(),
+        stub_frames.len(),
+        "no SSE frame may be added or dropped"
+    );
+
+    let mut seen_message_delta = false;
+    let mut seen_message_stop = false;
+    for (stub_frame, proxy_frame) in stub_frames.iter().zip(&proxy_frames) {
+        match sse_event_name(stub_frame).as_deref() {
+            Some("message_delta") => {
+                seen_message_delta = true;
+                assert_eq!(
+                    sse_event_name(proxy_frame).as_deref(),
+                    Some("message_delta")
+                );
+                assert_eq!(
+                    sse_data_json(proxy_frame),
+                    json!({
+                        "type": "message_delta",
+                        "delta": {
+                            "stop_reason": "model_context_window_exceeded",
+                            "stop_sequence": null
+                        },
+                        "usage": { "input_tokens": 4000, "output_tokens": 96 }
+                    }),
+                    "only delta.stop_reason changes"
+                );
+            }
+            Some("message_stop") => {
+                seen_message_stop = true;
+                assert_eq!(proxy_frame, stub_frame, "message_stop passes byte-for-byte");
+            }
+            _ => assert_eq!(
+                proxy_frame, stub_frame,
+                "every other SSE event passes byte-for-byte"
+            ),
+        }
+    }
+    assert!(
+        seen_message_delta,
+        "the stream must carry its message_delta event"
+    );
+    assert!(seen_message_stop, "message_stop must be present");
+}
+
+#[tokio::test]
+async fn route_anthropic_messages_non_stream_context_window_stop_maps_to_model_context_window_exceeded()
+ {
+    let p = spawn_proxy().await;
+    mount_native_models(&p, ANTHROPIC_MODEL_KEY).await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-request-id", "msg-ctx")
+                .set_body_json(anthropic_message_response(
+                    ANTHROPIC_MODEL_KEY,
+                    "max_tokens",
+                    Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+                )),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/v1/messages?beta=true"))
+        .json(&json!({
+            "model": ANTHROPIC_MODEL_KEY,
+            "max_tokens": 256,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        }))
+        .send()
+        .await
+        .expect("POST /v1/messages");
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-request-id").unwrap(), "msg-ctx");
+    let body: serde_json::Value = resp.json().await.expect("json body");
+    assert_eq!(
+        body,
+        json!({
+            "id": "msg_anthropic",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "partial" }],
+            "model": ANTHROPIC_MODEL_KEY,
+            "stop_reason": "model_context_window_exceeded",
+            "usage": { "input_tokens": 4000, "output_tokens": 96 }
+        }),
+        "the context-window stop maps and every other field survives"
+    );
+}
+
+#[tokio::test]
+async fn route_anthropic_messages_non_stream_requested_limit_keeps_max_tokens() {
+    for output_tokens in [256u64, 300] {
+        let p = spawn_proxy().await;
+        mount_native_models(&p, ANTHROPIC_MODEL_KEY).await;
+
+        let backend_bytes = serde_json::to_vec(&anthropic_message_response(
+            ANTHROPIC_MODEL_KEY,
+            "max_tokens",
+            Some(json!({ "input_tokens": 4000, "output_tokens": output_tokens })),
+        ))
+        .expect("serialize stub body");
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(backend_bytes.clone(), "application/json"),
+            )
+            .expect(1)
+            .mount(&p.mock)
+            .await;
+
+        let resp = p
+            .client
+            .post(p.url("/v1/messages"))
+            .json(&json!({
+                "model": ANTHROPIC_MODEL_KEY,
+                "max_tokens": 256,
+                "messages": [{ "role": "user", "content": "Hello" }]
+            }))
+            .send()
+            .await
+            .expect("POST /v1/messages");
+
+        assert_eq!(resp.status(), 200);
+        let body = resp.bytes().await.expect("response bytes");
+        assert_eq!(
+            body.as_ref(),
+            backend_bytes.as_slice(),
+            "output_tokens {output_tokens} at or above max_tokens 256 keeps the backend bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn route_anthropic_messages_non_stream_other_stop_reasons_unchanged() {
+    let p = spawn_proxy().await;
+    let cases = [
+        ("ibm/stop-end-turn", "end_turn"),
+        ("ibm/stop-sequence", "stop_sequence"),
+        ("ibm/stop-tool-use", "tool_use"),
+        ("ibm/stop-context-window", "model_context_window_exceeded"),
+    ];
+    let model_keys: Vec<&str> = cases.iter().map(|(model, _)| *model).collect();
+    mount_native_models_for(&p, &model_keys).await;
+
+    for (model, stop_reason) in cases {
+        let backend_bytes = serde_json::to_vec(&anthropic_message_response(
+            model,
+            stop_reason,
+            Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+        ))
+        .expect("serialize stub body");
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({ "model": model })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(backend_bytes.clone(), "application/json"),
+            )
+            .expect(1)
+            .mount(&p.mock)
+            .await;
+
+        let resp = p
+            .client
+            .post(p.url("/v1/messages"))
+            .json(&json!({
+                "model": model,
+                "max_tokens": 256,
+                "messages": [{ "role": "user", "content": "Hello" }]
+            }))
+            .send()
+            .await
+            .expect("POST /v1/messages");
+
+        assert_eq!(resp.status(), 200, "stub must answer case {model}");
+        let body = resp.bytes().await.expect("response bytes");
+        assert_eq!(
+            body.as_ref(),
+            backend_bytes.as_slice(),
+            "stop_reason {stop_reason} stays as the backend sent it"
+        );
+    }
+}
+
+#[tokio::test]
+async fn route_anthropic_messages_non_stream_unknown_counts_keep_max_tokens() {
+    let p = spawn_proxy().await;
+    let cases: Vec<(&str, Option<serde_json::Value>, Option<serde_json::Value>)> = vec![
+        ("ibm/count-no-usage", None, Some(json!(256))),
+        (
+            "ibm/count-no-output",
+            Some(json!({ "input_tokens": 4000 })),
+            Some(json!(256)),
+        ),
+        (
+            "ibm/count-string-output",
+            Some(json!({ "input_tokens": 4000, "output_tokens": "96" })),
+            Some(json!(256)),
+        ),
+        (
+            "ibm/count-zero-output",
+            Some(json!({ "input_tokens": 4000, "output_tokens": 0 })),
+            Some(json!(256)),
+        ),
+        (
+            "ibm/count-negative-output",
+            Some(json!({ "input_tokens": 4000, "output_tokens": -3 })),
+            Some(json!(256)),
+        ),
+        (
+            "ibm/count-missing-limit",
+            Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+            None,
+        ),
+        (
+            "ibm/count-fractional-limit",
+            Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+            Some(json!(256.5)),
+        ),
+        (
+            "ibm/count-string-limit",
+            Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+            Some(json!("256")),
+        ),
+        (
+            "ibm/count-zero-limit",
+            Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+            Some(json!(0)),
+        ),
+        (
+            "ibm/count-negative-limit",
+            Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+            Some(json!(-1)),
+        ),
+    ];
+    let model_keys: Vec<&str> = cases.iter().map(|(model, _, _)| *model).collect();
+    mount_native_models_for(&p, &model_keys).await;
+
+    for (model, usage, max_tokens) in cases {
+        let backend_bytes =
+            serde_json::to_vec(&anthropic_message_response(model, "max_tokens", usage))
+                .expect("serialize stub body");
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(body_partial_json(json!({ "model": model })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(backend_bytes.clone(), "application/json"),
+            )
+            .expect(1)
+            .mount(&p.mock)
+            .await;
+
+        let mut request = json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        });
+        if let Some(max_tokens) = max_tokens {
+            request
+                .as_object_mut()
+                .expect("request object")
+                .insert("max_tokens".to_string(), max_tokens);
+        }
+
+        let resp = p
+            .client
+            .post(p.url("/v1/messages"))
+            .json(&request)
+            .send()
+            .await
+            .expect("POST /v1/messages");
+
+        assert_eq!(resp.status(), 200, "stub must answer case {model}");
+        let body = resp.bytes().await.expect("response bytes");
+        assert_eq!(
+            body.as_ref(),
+            backend_bytes.as_slice(),
+            "case {model} has no comparable shortfall, so the body stays as sent"
+        );
+    }
+}
+
+#[tokio::test]
+async fn route_anthropic_messages_stream_context_window_stop_maps_in_message_delta() {
+    let p = spawn_proxy().await;
+    mount_native_models(&p, ANTHROPIC_MODEL_KEY).await;
+
+    let stub_stream = render_anthropic_stream(&anthropic_stream_events(96));
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(stub_stream.clone(), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/v1/messages"))
+        .json(&json!({
+            "model": ANTHROPIC_MODEL_KEY,
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        }))
+        .send()
+        .await
+        .expect("POST /v1/messages streaming");
+
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes().await.expect("stream bytes");
+    assert_anthropic_stream_rewrote_message_delta(&stub_stream, &bytes);
+}
+
+#[tokio::test]
+async fn route_anthropic_messages_stream_requested_limit_keeps_max_tokens() {
+    let p = spawn_proxy().await;
+    mount_native_models(&p, ANTHROPIC_MODEL_KEY).await;
+
+    let stub_stream = render_anthropic_stream(&anthropic_stream_events(256));
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(stub_stream.clone(), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let resp = p
+        .client
+        .post(p.url("/v1/messages"))
+        .json(&json!({
+            "model": ANTHROPIC_MODEL_KEY,
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        }))
+        .send()
+        .await
+        .expect("POST /v1/messages streaming");
+
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes().await.expect("stream bytes");
+    assert_eq!(
+        bytes.as_ref(),
+        stub_stream.as_slice(),
+        "output_tokens 256 at max_tokens 256 keeps the stream bytes"
+    );
+}
+
+fn raw_anthropic_models_listing() -> String {
+    json!({
+        "models": [{
+            "key": ANTHROPIC_MODEL_KEY,
+            "type": "llm",
+            "publisher": "ibm",
+            "architecture": "llama",
+            "format": "gguf",
+            "quantization": { "name": "Q4_K_M", "bits_per_weight": 4.5 },
+            "max_context_length": 8192,
+            "loaded_instances": [{ "id": "inst-0", "config": { "context_length": 4096 } }],
+            "capabilities": { "vision": false, "trained_for_tool_use": false }
+        }]
+    })
+    .to_string()
+}
+
+async fn serve_split_stream_connection(socket: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = vec![0u8; 16384];
+    let read = socket.read(&mut buf).await?;
+    if read == 0 {
+        return Ok(());
+    }
+    let request = String::from_utf8_lossy(&buf[..read]);
+    let request_line = request.lines().next().unwrap_or_default();
+
+    if request_line.starts_with("GET /api/v1/models ") {
+        let body = raw_anthropic_models_listing();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await?;
+        socket.write_all(body.as_bytes()).await?;
+        return socket.shutdown().await;
+    }
+    if !request_line.starts_with("POST /v1/messages ") {
+        socket
+            .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await?;
+        return socket.shutdown().await;
+    }
+
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        )
+        .await?;
+
+    let events = anthropic_stream_events(96);
+    let mut frames: Vec<String> = events
+        .iter()
+        .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+        .collect();
+    let message_stop = frames.pop().expect("message_stop frame");
+    let message_delta = frames.pop().expect("message_delta frame");
+    let prefix = frames.concat();
+    let split_at = message_delta.len() / 2;
+    let delta_bytes = message_delta.as_bytes();
+
+    socket.write_all(prefix.as_bytes()).await?;
+    socket.write_all(&delta_bytes[..split_at]).await?;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    // Ship the first terminator newline beside the payload and the last alone.
+    socket
+        .write_all(&delta_bytes[split_at..delta_bytes.len() - 1])
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    socket
+        .write_all(&delta_bytes[delta_bytes.len() - 1..])
+        .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    socket.write_all(message_stop.as_bytes()).await?;
+    socket.shutdown().await
+}
+
+async fn spawn_split_stream_backend() -> String {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind raw backend");
+    let addr = listener.local_addr().expect("raw backend addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                if let Err(_error) = serve_split_stream_connection(&mut socket).await {
+                    // the proxy may drop the stub connection at teardown
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn anthropic_stream_message_delta_split_across_chunks_rewrites_once() {
+    let backend_url = spawn_split_stream_backend().await;
+    let p = spawn_proxy_against_backend(&backend_url, 5, 5).await;
+
+    let resp = p
+        .client
+        .post(p.url("/v1/messages"))
+        .json(&json!({
+            "model": ANTHROPIC_MODEL_KEY,
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Hello" }]
+        }))
+        .send()
+        .await
+        .expect("POST /v1/messages streaming");
+
+    assert_eq!(resp.status(), 200);
+    let bytes = resp.bytes().await.expect("stream bytes");
+    let stub_stream = render_anthropic_stream(&anthropic_stream_events(96));
+    assert_anthropic_stream_rewrote_message_delta(&stub_stream, &bytes);
+
+    let text = std::str::from_utf8(&bytes).expect("utf8 stream");
+    assert_eq!(
+        text.matches("event: message_delta\n").count(),
+        1,
+        "the split message_delta must be relayed once"
+    );
+    assert_eq!(
+        text.matches("model_context_window_exceeded").count(),
+        1,
+        "the split stop reason must be rewritten once"
+    );
+}
+
+#[tokio::test]
+async fn route_v1_other_routes_stop_reason_not_rewritten() {
+    let p = spawn_proxy().await;
+    mount_native_models(&p, ANTHROPIC_MODEL_KEY).await;
+
+    let chat_body = serde_json::to_vec(&json!({
+        "id": "chatcmpl-stop",
+        "object": "chat.completion",
+        "choices": [{
+            "message": { "role": "assistant", "content": "partial" },
+            "finish_reason": "max_tokens"
+        }],
+        "stop_reason": "max_tokens",
+        "usage": { "input_tokens": 4000, "output_tokens": 96 }
+    }))
+    .expect("serialize chat body");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(chat_body.clone(), "application/json"),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let count_body = serde_json::to_vec(&anthropic_message_response(
+        ANTHROPIC_MODEL_KEY,
+        "max_tokens",
+        Some(json!({ "input_tokens": 4000, "output_tokens": 96 })),
+    ))
+    .expect("serialize count_tokens body");
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(count_body.clone(), "application/json"),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let error_body = serde_json::to_vec(&json!({
+        "type": "error",
+        "error": { "type": "invalid_request_error", "message": "missing max_tokens" }
+    }))
+    .expect("serialize error body");
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_raw(error_body.clone(), "application/json"),
+        )
+        .expect(1)
+        .mount(&p.mock)
+        .await;
+
+    let request = json!({
+        "model": ANTHROPIC_MODEL_KEY,
+        "max_tokens": 256,
+        "messages": [{ "role": "user", "content": "Hello" }]
+    });
+
+    let resp = p
+        .client
+        .post(p.url("/v1/chat/completions"))
+        .json(&request)
+        .send()
+        .await
+        .expect("POST /v1/chat/completions");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.bytes().await.expect("chat bytes").as_ref(),
+        chat_body.as_slice(),
+        "/v1/chat/completions keeps the backend bytes"
+    );
+
+    let resp = p
+        .client
+        .post(p.url("/v1/messages/count_tokens"))
+        .json(&request)
+        .send()
+        .await
+        .expect("POST /v1/messages/count_tokens");
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.bytes().await.expect("count_tokens bytes").as_ref(),
+        count_body.as_slice(),
+        "/v1/messages/count_tokens keeps the backend bytes"
+    );
+
+    let resp = p
+        .client
+        .post(p.url("/v1/messages"))
+        .json(&request)
+        .send()
+        .await
+        .expect("POST /v1/messages 400");
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.bytes().await.expect("error bytes").as_ref(),
+        error_body.as_slice(),
+        "a non-2xx /v1/messages response keeps the backend bytes"
+    );
 }
 
 // ── POST /v1/responses (LM Studio extension) ──────────────────────────────────

@@ -276,3 +276,48 @@ async fn rebuilt_listing_keeps_status_and_headers_but_drops_replaced_body_header
         .to_bytes();
     assert_eq!(&body[..], br#"{"data":[]}"#);
 }
+
+#[test]
+fn anthropic_messages_max_tokens_reads_only_the_messages_post_route() {
+    let body = json!({ "max_tokens": 256 });
+    assert_eq!(
+        anthropic_messages_max_tokens(&http::Method::POST, "/v1/messages", &body),
+        Some(256)
+    );
+    assert_eq!(
+        anthropic_messages_max_tokens(
+            &http::Method::POST,
+            "/v1/messages",
+            &json!({ "max_tokens": 255.0 })
+        ),
+        Some(255),
+        "an integral float max_tokens is read the client-input integer way"
+    );
+    assert_eq!(
+        anthropic_messages_max_tokens(&http::Method::GET, "/v1/messages", &body),
+        None
+    );
+    assert_eq!(
+        anthropic_messages_max_tokens(&http::Method::POST, "/v1/messages/count_tokens", &body),
+        None
+    );
+    assert_eq!(
+        anthropic_messages_max_tokens(&http::Method::POST, "/v1/chat/completions", &body),
+        None
+    );
+    for value in [json!(0), json!(-1), json!(255.5), json!("256"), json!(null)] {
+        assert_eq!(
+            anthropic_messages_max_tokens(
+                &http::Method::POST,
+                "/v1/messages",
+                &json!({ "max_tokens": value })
+            ),
+            None,
+            "max_tokens {value} is not a positive integer"
+        );
+    }
+    assert_eq!(
+        anthropic_messages_max_tokens(&http::Method::POST, "/v1/messages", &json!({})),
+        None
+    );
+}

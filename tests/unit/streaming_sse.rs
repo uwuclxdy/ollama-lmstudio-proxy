@@ -524,10 +524,15 @@ async fn passthrough_cancel_wires_real_frame_error() {
     token.cancel();
 
     let response = spawn_raw_response(write_minimal_200).await;
-    let result =
-        handle_passthrough_streaming_response(response, PassthroughProtocol::Anthropic, token, 60)
-            .await
-            .expect("cancelled passthrough stream must still build a response");
+    let result = handle_passthrough_streaming_response(
+        response,
+        PassthroughProtocol::Anthropic,
+        token,
+        60,
+        None,
+    )
+    .await
+    .expect("cancelled passthrough stream must still build a response");
 
     let (event, data) = collect_frame(result).await;
     assert_eq!(event.as_deref(), Some("error"));
@@ -543,6 +548,7 @@ async fn passthrough_midstream_error_wires_real_frame_error() {
         PassthroughProtocol::NativeV1,
         CancellationToken::new(),
         60,
+        None,
     )
     .await
     .expect("mid-stream network error must still build a response");
@@ -565,6 +571,7 @@ async fn passthrough_timeout_wires_real_frame_error() {
         PassthroughProtocol::OpenAi,
         CancellationToken::new(),
         1, // stream_timeout_seconds — well under the 2s stall above
+        None,
     )
     .await
     .expect("timed-out passthrough stream must still build a response");
@@ -573,4 +580,174 @@ async fn passthrough_timeout_wires_real_frame_error() {
     assert_eq!(event, None, "OpenAI SSE uses bare data: lines");
     assert_eq!(data["error"]["message"], json!(ERROR_TIMEOUT));
     assert_eq!(data["error"]["type"], json!("server_error"));
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Anthropic stop_reason mapping
+// ════════════════════════════════════════════════════════════════════════════
+
+use crate::streaming::sse::{AnthropicStopReasonRewriter, rewrite_anthropic_stop_reason_body};
+
+fn anthropic_body(stop_reason: &str, usage: &serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "partial" }],
+        "stop_reason": stop_reason,
+        "usage": usage
+    }))
+    .expect("serialize body")
+}
+
+#[test]
+fn anthropic_stop_reason_body_rewrites_shortfall_below_requested_limit() {
+    let body = anthropic_body(
+        "max_tokens",
+        &json!({ "input_tokens": 4000, "output_tokens": 96 }),
+    );
+    let rewritten = rewrite_anthropic_stop_reason_body(&body, 256)
+        .expect("a shortfall below the requested limit maps the stop reason");
+    let value: serde_json::Value = serde_json::from_slice(&rewritten).expect("rewritten json");
+    assert_eq!(
+        value,
+        json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "partial" }],
+            "stop_reason": "model_context_window_exceeded",
+            "usage": { "input_tokens": 4000, "output_tokens": 96 }
+        }),
+        "only stop_reason changes"
+    );
+}
+
+#[test]
+fn anthropic_stop_reason_body_keeps_backend_bytes_without_a_shortfall() {
+    let cases = [
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": 256 }),
+            256,
+        ),
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": 300 }),
+            256,
+        ),
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": 0 }),
+            256,
+        ),
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": -5 }),
+            256,
+        ),
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": "96" }),
+            256,
+        ),
+        ("max_tokens", json!({ "input_tokens": 4000 }), 256),
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": 96 }),
+            0,
+        ),
+        (
+            "max_tokens",
+            json!({ "input_tokens": 4000, "output_tokens": 96 }),
+            -256,
+        ),
+        (
+            "end_turn",
+            json!({ "input_tokens": 4000, "output_tokens": 96 }),
+            256,
+        ),
+        (
+            "stop_sequence",
+            json!({ "input_tokens": 4000, "output_tokens": 96 }),
+            256,
+        ),
+        (
+            "tool_use",
+            json!({ "input_tokens": 4000, "output_tokens": 96 }),
+            256,
+        ),
+        (
+            "model_context_window_exceeded",
+            json!({ "input_tokens": 4000, "output_tokens": 96 }),
+            256,
+        ),
+    ];
+    for (stop_reason, usage, max_tokens) in cases {
+        let body = anthropic_body(stop_reason, &usage);
+        assert!(
+            rewrite_anthropic_stop_reason_body(&body, max_tokens).is_none(),
+            "stop_reason {stop_reason}, usage {usage}, max_tokens {max_tokens} must keep the backend bytes"
+        );
+    }
+
+    let no_usage = serde_json::to_vec(&json!({
+        "id": "msg_1",
+        "stop_reason": "max_tokens"
+    }))
+    .expect("serialize body");
+    assert!(rewrite_anthropic_stop_reason_body(&no_usage, 256).is_none());
+    assert!(rewrite_anthropic_stop_reason_body(b"not json", 256).is_none());
+}
+
+const ANTHROPIC_STREAM_STUB: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":4000,\"output_tokens\":96}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_STREAM_REWRITTEN: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\"}\n\n",
+    "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"model_context_window_exceeded\",\"stop_sequence\":null},\"type\":\"message_delta\",\"usage\":{\"input_tokens\":4000,\"output_tokens\":96}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+#[test]
+fn anthropic_stop_reason_rewriter_rewrites_split_frames_once() {
+    for split_at in 0..=ANTHROPIC_STREAM_STUB.len() {
+        let mut rewriter = AnthropicStopReasonRewriter::new(256);
+        let mut output = rewriter.push(&ANTHROPIC_STREAM_STUB.as_bytes()[..split_at]);
+        output.extend_from_slice(&rewriter.push(&ANTHROPIC_STREAM_STUB.as_bytes()[split_at..]));
+        output.extend_from_slice(&rewriter.finish());
+        assert_eq!(
+            std::str::from_utf8(&output).expect("utf8 output"),
+            ANTHROPIC_STREAM_REWRITTEN,
+            "split at byte {split_at} must relay the stream once with only delta.stop_reason rewritten"
+        );
+    }
+
+    let mut rewriter = AnthropicStopReasonRewriter::new(256);
+    let mut output = rewriter.push(ANTHROPIC_STREAM_STUB.as_bytes());
+    output.extend_from_slice(&rewriter.finish());
+    assert_eq!(
+        std::str::from_utf8(&output).expect("utf8 output"),
+        ANTHROPIC_STREAM_REWRITTEN
+    );
+}
+
+#[test]
+fn anthropic_stop_reason_rewriter_keeps_non_shortfall_streams_unchanged() {
+    let stub = ANTHROPIC_STREAM_STUB.replace("\"output_tokens\":96", "\"output_tokens\":256");
+    let mut rewriter = AnthropicStopReasonRewriter::new(256);
+    let mut output = rewriter.push(stub.as_bytes());
+    output.extend_from_slice(&rewriter.finish());
+    assert_eq!(std::str::from_utf8(&output).expect("utf8 output"), stub);
+}
+
+#[test]
+fn anthropic_stop_reason_rewriter_flushes_an_incomplete_frame_unchanged() {
+    let tail = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"max_tokens\"}";
+    let mut rewriter = AnthropicStopReasonRewriter::new(256);
+    assert_eq!(rewriter.push(tail.as_bytes()), b"");
+    assert_eq!(rewriter.finish(), tail.as_bytes());
 }

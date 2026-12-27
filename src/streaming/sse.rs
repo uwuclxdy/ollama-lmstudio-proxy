@@ -681,11 +681,179 @@ impl PassthroughProtocol {
     }
 }
 
+/// Anthropic stop reason for a response cut off by the model's context window.
+const MODEL_CONTEXT_WINDOW_EXCEEDED: &str = "model_context_window_exceeded";
+
+/// LM Studio maps both its requested-limit cutoff and its context-length
+/// cutoff to Anthropic's `max_tokens`; its own limit branch compares the
+/// predicted output token count against the request's `max_tokens`, so a
+/// count strictly below the request is the context-window case (at or above
+/// it is the requested limit). Missing or non-numeric counts, and
+/// non-positive counts or limits, leave the stop reason as sent.
+fn is_context_window_shortfall(
+    stop_reason: Option<&Value>,
+    output_tokens: Option<&Value>,
+    requested_max_tokens: i64,
+) -> bool {
+    if stop_reason.and_then(Value::as_str) != Some("max_tokens") || requested_max_tokens <= 0 {
+        return false;
+    }
+    let Some(output_tokens) = output_tokens.and_then(Value::as_f64) else {
+        return false;
+    };
+    output_tokens.is_finite() && output_tokens > 0.0 && output_tokens < requested_max_tokens as f64
+}
+
+/// Rewrite a `/v1/messages` non-stream response body's top-level `stop_reason`
+/// to `model_context_window_exceeded` when the context window cut the response
+/// short of the requested output limit. `None` keeps the backend's exact bytes.
+pub(crate) fn rewrite_anthropic_stop_reason_body(
+    body: &[u8],
+    requested_max_tokens: i64,
+) -> Option<Vec<u8>> {
+    let mut payload: Value = serde_json::from_slice(body).ok()?;
+    let shortfall = is_context_window_shortfall(
+        payload.get("stop_reason"),
+        payload.pointer("/usage/output_tokens"),
+        requested_max_tokens,
+    );
+    if !shortfall {
+        return None;
+    }
+    payload.as_object_mut()?.insert(
+        "stop_reason".to_string(),
+        Value::String(MODEL_CONTEXT_WINDOW_EXCEEDED.to_string()),
+    );
+    serde_json::to_vec(&payload).ok()
+}
+
+/// Rewrite one complete SSE frame (`...\n\n`) when it is an Anthropic
+/// `message_delta` event whose `delta.stop_reason` is `max_tokens` below the
+/// requested limit; every other frame returns `None` so it passes through
+/// byte-for-byte.
+fn rewrite_anthropic_message_delta_frame(
+    frame: &[u8],
+    requested_max_tokens: i64,
+) -> Option<Vec<u8>> {
+    let block = frame.strip_suffix(SSE_MESSAGE_BOUNDARY.as_bytes())?;
+    let text = std::str::from_utf8(block).ok()?;
+    let lines: Vec<&str> = text.split('\n').collect();
+
+    let mut event_name: Option<&str> = None;
+    let mut data_line: Option<(usize, &str, &str)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = line.strip_prefix("event:") {
+            event_name = Some(name.trim());
+        } else if let Some(rest) = line.strip_prefix("data:") {
+            if data_line.is_some() {
+                return None;
+            }
+            let (prefix, payload) = match rest.strip_prefix(' ') {
+                Some(payload) => ("data: ", payload),
+                None => ("data:", rest),
+            };
+            data_line = Some((index, prefix, payload));
+        }
+    }
+    let (data_index, data_prefix, payload_text) = data_line?;
+    let mut payload: Value = serde_json::from_str(payload_text).ok()?;
+    let is_message_delta = event_name == Some("message_delta")
+        || payload.get("type").and_then(Value::as_str) == Some("message_delta");
+    if !is_message_delta {
+        return None;
+    }
+    let shortfall = is_context_window_shortfall(
+        payload.pointer("/delta/stop_reason"),
+        payload.pointer("/usage/output_tokens"),
+        requested_max_tokens,
+    );
+    if !shortfall {
+        return None;
+    }
+    payload.get_mut("delta")?.as_object_mut()?.insert(
+        "stop_reason".to_string(),
+        Value::String(MODEL_CONTEXT_WINDOW_EXCEEDED.to_string()),
+    );
+    let serialized = serde_json::to_string(&payload).ok()?;
+
+    let mut rebuilt = String::with_capacity(frame.len() + serialized.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            rebuilt.push('\n');
+        }
+        if index == data_index {
+            rebuilt.push_str(data_prefix);
+            rebuilt.push_str(&serialized);
+        } else {
+            rebuilt.push_str(line);
+        }
+    }
+    rebuilt.push_str(SSE_MESSAGE_BOUNDARY);
+    Some(rebuilt.into_bytes())
+}
+
+/// Incremental frame buffer for the Anthropic `/v1/messages` passthrough
+/// stream: complete `\n\n`-terminated frames pass through byte-for-byte
+/// except a `message_delta` whose stop reason maps to the context window,
+/// which is rewritten once. A frame split across upstream chunks is held
+/// until its terminator arrives so the rewrite never sees a partial event.
+struct AnthropicStopReasonRewriter {
+    requested_max_tokens: i64,
+    pending: Vec<u8>,
+}
+
+impl AnthropicStopReasonRewriter {
+    fn new(requested_max_tokens: i64) -> Self {
+        Self {
+            requested_max_tokens,
+            pending: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.pending.extend_from_slice(chunk);
+        let mut output = Vec::new();
+        while let Some(position) = self
+            .pending
+            .windows(SSE_MESSAGE_BOUNDARY.len())
+            .position(|window| window == SSE_MESSAGE_BOUNDARY.as_bytes())
+        {
+            let frame_end = position + SSE_MESSAGE_BOUNDARY.len();
+            let frame = &self.pending[..frame_end];
+            match rewrite_anthropic_message_delta_frame(frame, self.requested_max_tokens) {
+                Some(rewritten) => output.extend_from_slice(&rewritten),
+                None => output.extend_from_slice(frame),
+            }
+            self.pending.drain(..frame_end);
+        }
+        output
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+fn flush_pending_bytes(
+    tx: &mpsc::UnboundedSender<Result<bytes::Bytes, std::io::Error>>,
+    rewriter: Option<&mut AnthropicStopReasonRewriter>,
+) {
+    if let Some(rewriter) = rewriter {
+        let tail = rewriter.finish();
+        if !tail.is_empty()
+            && let Err(_sent) = tx.send(Ok(bytes::Bytes::from(tail)))
+        {
+            // the client already dropped the stream
+        }
+    }
+}
+
 pub async fn handle_passthrough_streaming_response(
     response: reqwest::Response,
     protocol: PassthroughProtocol,
     cancellation_token: CancellationToken,
     stream_timeout_seconds: u64,
+    anthropic_max_tokens: Option<i64>,
 ) -> Result<axum::response::Response, ProxyError> {
     let (tx, rx) = mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
     let stream_id = STREAM_COUNTER.fetch_add(1, Ordering::Relaxed) % 1_000_000;
@@ -694,11 +862,18 @@ pub async fn handle_passthrough_streaming_response(
     tokio::spawn(async move {
         let mut stream = response.bytes_stream();
         let mut chunk_count = 0u64;
+        let mut stop_reason_rewriter = match (protocol, anthropic_max_tokens) {
+            (PassthroughProtocol::Anthropic, Some(requested_max_tokens)) => {
+                Some(AnthropicStopReasonRewriter::new(requested_max_tokens))
+            }
+            _ => None,
+        };
 
         loop {
             tokio::select! {
                 biased;
                 _ = cancellation_token.cancelled() => {
+                    flush_pending_bytes(&tx, stop_reason_rewriter.as_mut());
                     let cancel_data = protocol.frame_error(ERROR_CANCELLED);
                     let _ = tx.send(Ok(bytes::Bytes::from(cancel_data)));
                     break;
@@ -707,17 +882,34 @@ pub async fn handle_passthrough_streaming_response(
                     match chunk_result {
                         Ok(Some(Ok(chunk))) => {
                             chunk_count += 1;
-                            if tx.send(Ok(chunk)).is_err() {
-                                break;
+                            match stop_reason_rewriter.as_mut() {
+                                Some(rewriter) => {
+                                    let relayed = rewriter.push(&chunk);
+                                    if !relayed.is_empty()
+                                        && tx.send(Ok(bytes::Bytes::from(relayed))).is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    if tx.send(Ok(chunk)).is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Ok(Some(Err(e))) => {
+                            flush_pending_bytes(&tx, stop_reason_rewriter.as_mut());
                             let error_data = protocol.frame_error(&format!("streaming error: {}", e));
                             let _ = tx.send(Ok(bytes::Bytes::from(error_data)));
                             break;
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            flush_pending_bytes(&tx, stop_reason_rewriter.as_mut());
+                            break;
+                        }
                         Err(_) => {
+                            flush_pending_bytes(&tx, stop_reason_rewriter.as_mut());
                             let timeout_data = protocol.frame_error(ERROR_TIMEOUT);
                             let _ = tx.send(Ok(bytes::Bytes::from(timeout_data)));
                             break;
